@@ -450,6 +450,27 @@ def _assumption_rows(
             "source": "Python WACC",
         },
         {
+            "item": "Terminal WACC",
+            "value": _fmt_pct(applied.get("terminal_wacc") or wacc_block.get("terminal_wacc")),
+            "justification": (
+                "Economy-linked mature WACC: beta fades halfway toward 1.0 within "
+                "0.80–1.20 (terminal beta {t_beta}, terminal Ke {t_ke}), dropping "
+                "temporary size and company-specific premia, blended with after-tax "
+                "Kd and floored at perpetuity g + 200 bp."
+            ).format(
+                t_beta=(
+                    f"{_finite(applied.get('terminal_beta') or wacc_block.get('terminal_beta')):.2f}"
+                    if _finite(applied.get("terminal_beta") or wacc_block.get("terminal_beta")) is not None
+                    else "N/A"
+                ),
+                t_ke=_fmt_pct(
+                    applied.get("terminal_cost_of_equity")
+                    or wacc_block.get("terminal_cost_of_equity")
+                ),
+            ),
+            "source": "Python terminal WACC (Damodaran mature-beta fade)",
+        },
+        {
             "item": "Cost of equity",
             "value": _fmt_pct(ke),
             "justification": (

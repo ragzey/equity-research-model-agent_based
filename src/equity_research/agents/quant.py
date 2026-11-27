@@ -28,7 +28,10 @@ MARGINAL_TAX_RATE = 0.21
 EQUITY_RISK_PREMIUM = 0.05
 TREASURY_10Y_TICKER = "^TNX"
 TERMINAL_GROWTH_DEFAULT = 0.025
-TERMINAL_WACC_TARGET = 0.08
+# Damodaran mature-company beta rail for perpetual terminal value (years N+1 onward).
+TERMINAL_BETA_FLOOR = 0.80
+TERMINAL_BETA_CAP = 1.20
+TERMINAL_SPREAD_FLOOR = 0.02
 
 DEBT_LABELS = ("total debt",)
 CURRENT_DEBT_LABELS = ("current debt", "current debt and capital lease obligation")
@@ -129,6 +132,40 @@ def extract_debt_and_cash(balance_sheet: Dict[Any, Any]) -> tuple[float, float, 
         cash = 0.0
         logger.warning("Cash field unavailable; using zero and flagging this in summary.")
     return max(total_debt, 0.0), max(cash, 0.0), cash_missing
+
+
+def calculate_terminal_wacc(
+    *,
+    beta: float,
+    risk_free_rate: float,
+    market_erp: float,
+    weight_equity: float,
+    weight_debt: float,
+    after_tax_cost_of_debt: float,
+    terminal_growth: float,
+) -> Dict[str, Any]:
+    """
+    Calculate an economy-linked terminal WACC using mature-beta convergence.
+
+    Pulls current beta halfway toward 1.0, clamps to [0.80, 1.20], fades out
+    temporary size and company-specific premia, and blends mature cost of
+    equity with after-tax cost of debt using the firm's capital weights.
+    """
+    blended_beta = 0.5 * float(beta) + 0.5 * 1.0
+    terminal_beta = min(TERMINAL_BETA_CAP, max(TERMINAL_BETA_FLOOR, blended_beta))
+    terminal_ke = float(risk_free_rate) + terminal_beta * float(market_erp)
+    raw_terminal_wacc = (
+        float(weight_equity) * terminal_ke
+        + float(weight_debt) * float(after_tax_cost_of_debt)
+    )
+    floor = float(terminal_growth) + TERMINAL_SPREAD_FLOOR
+    terminal_wacc = max(floor, raw_terminal_wacc)
+    return {
+        "terminal_beta": round(terminal_beta, 4),
+        "terminal_cost_of_equity": round(terminal_ke, 6),
+        "terminal_wacc": round(terminal_wacc, 6),
+        "spread_floor_applied": terminal_wacc > raw_terminal_wacc + 1e-12,
+    }
 
 
 def _no_debt_result(risk_free_rate: float) -> Dict[str, Any]:
@@ -292,10 +329,17 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         firm_type=assumptions.get("firm_type"),
         packet=state.get("industry_macro_packet"),
     )
-    terminal_wacc = max(
-        terminal_growth + 0.02,
-        min(TERMINAL_WACC_TARGET, max(wacc, 0.065)),
+    terminal_wacc_details = calculate_terminal_wacc(
+        beta=beta_value,
+        risk_free_rate=risk_free_rate,
+        market_erp=market_erp,
+        weight_equity=wacc_results["weight_equity"],
+        weight_debt=wacc_results["weight_debt"],
+        after_tax_cost_of_debt=debt_results["after_tax_cost_of_debt"],
+        terminal_growth=terminal_growth,
     )
+    terminal_wacc = terminal_wacc_details["terminal_wacc"]
+    wacc_results = {**wacc_results, **terminal_wacc_details}
 
     dcf_results = perform_3stage_dcf_valuation(
         base_revenue=base_revenue,
@@ -355,6 +399,8 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
                 "sales_to_capital": sales_to_capital,
                 "stable_sales_to_capital": stable_sales_to_capital,
                 "terminal_growth_rate": terminal_growth,
+                "terminal_beta": terminal_wacc_details["terminal_beta"],
+                "terminal_cost_of_equity": terminal_wacc_details["terminal_cost_of_equity"],
                 "terminal_wacc": terminal_wacc,
             },
             "cost_of_equity": cost_of_equity,

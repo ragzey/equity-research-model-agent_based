@@ -1,12 +1,42 @@
-# Bug Fixes & Pipeline Cleanup Log
+# Bug Fixes & Model Updates Log
 
-**Date:** 2026-11-27  
-**Scope:** Phase 1 — Objective bug fixes, wasted AI call removal, early bank/REIT exit, and code hygiene  
-**Tests:** 220 unit tests passing (`python -m unittest discover -s tests -q`)
+**Last Updated:** 2026-11-27  
+**Tests:** 225 unit tests passing (`python -m unittest discover -s tests -q`)
 
 ---
 
-## Summary of Fixes
+## Update 2 — Economy-Linked Mature-Beta Terminal WACC (Replacing Fixed 8.0% Cap)
+
+### What Was Wrong
+- In `src/equity_research/agents/quant.py`, while **initial WACC** (Years 1–5) was properly calculated from live 10-Year Treasury (`^TNX`), beta × ERP, size/company-specific premia, and TRACE/Damodaran after-tax Cost of Debt, the **terminal WACC** (Year 11+ perpetuity, typically 65%–85% of DCF enterprise value) was capped by a hardcoded constant (`TERMINAL_WACC_TARGET = 0.08`):
+  ```python
+  terminal_wacc = max(terminal_growth + 0.02, min(0.08, max(wacc, 0.065)))
+  ```
+- This caused three valuation distortions:
+  1. **Disconnected from live interest rates:** When 10-Year Treasury yields sit around 4.5% and ERP is 5.0%, even an average S&P 500 equity cost is ~9.5%, yet every firm with WACC above 8.0% was forced down to 8.0% in perpetuity.
+  2. **Erased risk differences on risky firms:** A steady retailer (`β = 0.90`, WACC 8.8%) and a volatile high-beta growth firm (`β = 1.80`, WACC 14.5%) both received the exact same `8.0%` terminal WACC, inflating terminal values for risky companies.
+  3. **Asymmetric floor:** Very low historical betas could keep discount rates abnormally low forever without drifting toward market risk.
+
+### What Changed
+- **`src/equity_research/agents/quant.py`:** Replaced `TERMINAL_WACC_TARGET = 0.08` with `calculate_terminal_wacc()`:
+  1. **Mature Beta Convergence:** Pulls current beta halfway toward `1.0` (`0.5 × β + 0.5 × 1.0`), clamped within `[0.80, 1.20]` (`TERMINAL_BETA_FLOOR = 0.80`, `TERMINAL_BETA_CAP = 1.20`).
+  2. **Economy-Linked Mature Cost of Equity:** Recomputes `terminal_ke = Rf + terminal_beta × ERP` using the live 10-Year Treasury (`^TNX`) and reviewed ERP, fading out temporary small-cap size and company-specific premia as the firm reaches steady state.
+  3. **Real Capital Weights & Debt Cost:** Blends `terminal_ke` with the firm's actual after-tax Cost of Debt (`weight_equity × terminal_ke + weight_debt × after_tax_Kd`), retaining the `terminal_growth + 200 bp` safety floor (`TERMINAL_SPREAD_FLOOR = 0.02`).
+- **`src/equity_research/tools/report_pack.py` & `src/equity_research/agents/writer.py`:** Added explicit **Terminal WACC**, **Terminal beta (0.80–1.20 mature fade)**, and **Terminal cost of equity** disclosures to the Assumption Register and Appendix A (WACC build-up).
+- **`tests/test_valuation.py`:** Added `TerminalWaccTests` (5 new tests covering the `1.20` cap, `0.80` floor, mid-range fade, live `Rf` sensitivity, and `g + 2%` spread floor).
+
+### Academic & Practitioner References
+1. **Aswath Damodaran (NYU Stern), *Investment Valuation: Tools and Techniques for Determining the Value of Any Asset*, 3rd ed. (Wiley, 2012), Chapter 12 — "Closure in Valuation: Estimating Terminal Value":** Recommends that as a firm transitions into perpetual stable growth, its equity beta should move toward `1.0`—typically bounded inside **`0.80–1.20`** (the empirical range covering roughly two-thirds of mature US operating firms)—and temporary startup/small-cap premia should fade as the firm matures.
+2. **Aswath Damodaran, NYU Stern Valuation Resources & Lecture Notes (*Closure in Valuation / Intrinsic Valuation*):** [https://pages.stern.nyu.edu/~adamodar/](https://pages.stern.nyu.edu/~adamodar/) — Emphasizes tying terminal cost of capital to the live risk-free rate and equity risk premium rather than a fixed nominal discount rate, and keeping terminal WACC internally consistent with perpetual growth (`g`).
+3. **Marshall E. Blume, "Betas and Their Regression Tendencies," *The Journal of Finance*, Vol. 30, No. 3 (June 1975), pp. 785–795:** Foundational empirical study demonstrating that historical equity betas exhibit mean reversion toward the market average (`1.0`) over multi-year horizons.
+4. **Tim Koller, Marc Goedhart, & David Wessels (McKinsey & Company), *Valuation: Measuring and Managing the Value of Companies*, 7th ed. (Wiley, 2020):** Recommends grounding continuing-value (terminal) cost of capital in steady-state business risk and current interest-rate conditions rather than an arbitrary constant cap.
+
+---
+
+## Update 1 — Phase 1 Objective Bug Fixes & Pipeline Cleanup
+
+**Date:** 2026-11-27  
+**Scope:** Objective bug fixes, wasted AI call removal, early bank/REIT exit, and code hygiene
 
 ### 1. Fixed silent 80% → 50% growth cap on Scale-Up stocks
 - **What was wrong:** For hyper-growth `Scale-up High-Growth` stocks whose growth-path view is `still_ramping`, the assumption menu intentionally offered an **80%** stretch growth option (`SCALEUP_STRETCH_RATE`). Even when the Architect selected it and both the Reviewer and Assumption Auditor approved it, `quant_analyst_node` silently clamped `high_growth_rate` back down to the classifier's `50%` base ceiling (`high_growth_rate_bounds = [0.20, 0.50]`). Meanwhile, the Bull scenario used 80%, causing a silent mismatch.
@@ -60,8 +90,8 @@
 ---
 
 ## Deferred for Future Discussion (Judgmental Valuation Changes)
-The following items were intentionally kept out of this bug-fix pass and deferred for separate design review:
-- Long-run discount rate cap (`TERMINAL_WACC_TARGET = 0.08` in `quant.py`)
+The following items remain deferred for separate design review:
 - Trailing Twelve Months (TTM) vs. latest annual 10-K base year
 - Stock-based compensation (SBC) / share dilution and buybacks
 - R&D / intangible reinvestment adjustments
+- Streamlining overlapping AI research calls and relaxing exact-substring quote checks

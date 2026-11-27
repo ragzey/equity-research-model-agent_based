@@ -655,9 +655,15 @@ def _thesis_section(pack: Dict[str, Any], why: str) -> str:
 def _wacc_appendix(summary: Dict[str, Any], state: EquityResearchState) -> str:
     inputs = summary.get("valuation_date_inputs") or {}
     classification = summary.get("firm_classification") or {}
+    applied = summary.get("applied_dcf_assumptions") or {}
     cost_of_debt = summary.get("cost_of_debt") or {}
     wacc_block = summary.get("wacc") or {}
     details = cost_of_debt.get("details") or {}
+    terminal_beta = applied.get("terminal_beta") or wacc_block.get("terminal_beta")
+    terminal_ke = applied.get("terminal_cost_of_equity") or wacc_block.get(
+        "terminal_cost_of_equity"
+    )
+    terminal_wacc = applied.get("terminal_wacc") or wacc_block.get("terminal_wacc")
     return f"""- Risk-free rate: {_fmt_percent(inputs.get("risk_free_rate"))}
 - Beta: {_fmt_number(inputs.get("beta"))}
 - Equity risk premium: {_fmt_percent(inputs.get("market_equity_risk_premium"))}
@@ -670,6 +676,9 @@ def _wacc_appendix(summary: Dict[str, Any], state: EquityResearchState) -> str:
 - Equity weight: {_fmt_percent(wacc_block.get("weight_equity"))}
 - Debt weight (book debt proxy): {_fmt_percent(wacc_block.get("weight_debt"))}
 - WACC: {_fmt_percent(state.get("discount_rate"))}
+- Terminal beta (mature fade, 0.80–1.20): {_fmt_number(terminal_beta)}
+- Terminal cost of equity: {_fmt_percent(terminal_ke)}
+- Terminal WACC: {_fmt_percent(terminal_wacc)}
 - Damodaran spreads as-of: {details.get("damodaran_spreads_as_of", "n/a")}
 """
 

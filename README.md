@@ -86,7 +86,7 @@ Corporate bonds trade over-the-counter, so the pipeline uses a hybrid cost-of-de
 ├── data/damodaran_spreads.json  # Dated synthetic credit rating spread table
 ├── gui_templates/ & gui_static/ # Local dashboard frontend
 ├── outputs/reports/             # Generated Markdown, PDF, and GUI JSON files (gitignored)
-├── tests/                       # Unit test suite (220 tests)
+├── tests/                       # Unit test suite (225 tests)
 └── src/equity_research/
     ├── agents/                  # LangGraph nodes (Aggregator, research agents, Quant, Writer, Auditors)
     ├── graphs/                  # Shared state ledger, desk handoffs, and compiled StateGraph
@@ -156,7 +156,8 @@ $env:PYTHONPATH = "$PWD\src"
 
 For full file-by-file details, see [`BUG_FIXES.md`](BUG_FIXES.md). Historical build logs are kept in [`FINAL_MODEL.md`](FINAL_MODEL.md), [`PROJECT_LOG.md`](PROJECT_LOG.md), [`WORK_LOG.md`](WORK_LOG.md), and [`IMPLEMENTATION_LOG.md`](IMPLEMENTATION_LOG.md).
 
-### Recent Fixes (Phase 1 Cleanup — 220 Tests Passing)
+### Recent Fixes & Updates (225 Tests Passing)
+- **Economy-linked Terminal WACC (`quant.py`, `report_pack.py`, `writer.py`):** Replaced the hardcoded `8.0%` terminal WACC cap (`TERMINAL_WACC_TARGET`) with a mature-beta fade (pulling beta halfway toward `1.0`, clamped to `0.80–1.20`), fading temporary size/company-specific premia, and recalculating terminal WACC from live `^TNX`, ERP, and after-tax Cost of Debt (floored at `g + 200 bp`). Grounded in Aswath Damodaran (*Investment Valuation*, Ch. 12, NYU Stern: [pages.stern.nyu.edu/~adamodar/](https://pages.stern.nyu.edu/~adamodar/)), Blume (*Journal of Finance*, 1975), and McKinsey (*Valuation*, 7th ed.) — full citations in [`BUG_FIXES.md`](BUG_FIXES.md).
 - **Scale-up stretch growth bug (`quant.py`):** Fixed a silent clamp that chopped approved `Scale-up High-Growth` (`still_ramping`) 80% stretch growth rates back down to the 50% base cap.
 - **Removed ignored AI calls (`operations.py`, `growth_path.py`):** Both nodes previously made paid LLM calls whose structured labels were unconditionally overwritten by Python. They now run purely in Python, saving 1–2 API calls per run with identical valuation math.
 - **Early exit for banks & REITs (`graph.py`, `firm_classifier.py`):** Added `Real Estate` (REITs) alongside financial firms as out of scope and moved `valuation_router` directly after `aggregator`, saving 4 wasted AI calls on unsupported tickers.

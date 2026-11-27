@@ -3,6 +3,7 @@
 import unittest
 from datetime import datetime
 
+from equity_research.agents.quant import calculate_terminal_wacc
 from equity_research.tools.firm_classifier import (
     calculate_revenue_cagr,
     classify_firm_and_adjust_assumptions,
@@ -230,6 +231,86 @@ class ValuationTests(unittest.TestCase):
                 cash_and_equivalents=0,
                 terminal_growth_rate=0.025,
             )
+
+
+class TerminalWaccTests(unittest.TestCase):
+    def test_high_beta_fades_to_cap_and_is_not_clamped_to_8_percent(self):
+        result = calculate_terminal_wacc(
+            beta=1.80,
+            risk_free_rate=0.045,
+            market_erp=0.05,
+            weight_equity=0.90,
+            weight_debt=0.10,
+            after_tax_cost_of_debt=0.045,
+            terminal_growth=0.035,
+        )
+        # 0.5*1.8 + 0.5 = 1.4 -> clamped to 1.20 -> terminal Ke = 10.5%
+        # terminal WACC = 0.9*10.5% + 0.1*4.5% = 9.90%
+        self.assertAlmostEqual(result["terminal_beta"], 1.20)
+        self.assertAlmostEqual(result["terminal_cost_of_equity"], 0.105)
+        self.assertAlmostEqual(result["terminal_wacc"], 0.099)
+        self.assertFalse(result["spread_floor_applied"])
+
+    def test_low_beta_floors_at_0_80(self):
+        result = calculate_terminal_wacc(
+            beta=0.40,
+            risk_free_rate=0.045,
+            market_erp=0.05,
+            weight_equity=1.0,
+            weight_debt=0.0,
+            after_tax_cost_of_debt=0.04,
+            terminal_growth=0.025,
+        )
+        # 0.5*0.4 + 0.5 = 0.70 -> floored at 0.80 -> terminal Ke = 8.5%
+        self.assertAlmostEqual(result["terminal_beta"], 0.80)
+        self.assertAlmostEqual(result["terminal_wacc"], 0.085)
+
+    def test_mid_beta_moves_halfway_toward_one(self):
+        result = calculate_terminal_wacc(
+            beta=1.20,
+            risk_free_rate=0.04,
+            market_erp=0.05,
+            weight_equity=1.0,
+            weight_debt=0.0,
+            after_tax_cost_of_debt=0.04,
+            terminal_growth=0.025,
+        )
+        self.assertAlmostEqual(result["terminal_beta"], 1.10)
+        self.assertAlmostEqual(result["terminal_wacc"], 0.095)
+
+    def test_terminal_wacc_tracks_live_risk_free_rate(self):
+        low_rf = calculate_terminal_wacc(
+            beta=1.0,
+            risk_free_rate=0.03,
+            market_erp=0.05,
+            weight_equity=1.0,
+            weight_debt=0.0,
+            after_tax_cost_of_debt=0.03,
+            terminal_growth=0.02,
+        )
+        high_rf = calculate_terminal_wacc(
+            beta=1.0,
+            risk_free_rate=0.055,
+            market_erp=0.05,
+            weight_equity=1.0,
+            weight_debt=0.0,
+            after_tax_cost_of_debt=0.05,
+            terminal_growth=0.02,
+        )
+        self.assertAlmostEqual(high_rf["terminal_wacc"] - low_rf["terminal_wacc"], 0.025)
+
+    def test_respects_terminal_growth_spread_floor(self):
+        result = calculate_terminal_wacc(
+            beta=0.80,
+            risk_free_rate=0.01,
+            market_erp=0.03,
+            weight_equity=0.5,
+            weight_debt=0.5,
+            after_tax_cost_of_debt=0.02,
+            terminal_growth=0.03,
+        )
+        self.assertAlmostEqual(result["terminal_wacc"], 0.05)
+        self.assertTrue(result["spread_floor_applied"])
 
 
 if __name__ == "__main__":
