@@ -29,27 +29,27 @@ from ..agents.writer import lead_writer_node
 from .state import EquityResearchState
 
 
+def _research_fanout_node(state: EquityResearchState):
+    """Fan-out synchronization node for in-scope operating companies."""
+    return {}
+
+
 def build_research_graph():
     """
     Build the current flow.
 
-    Competitive and Qualitative run in parallel after aggregation. Industry/macro,
-    company/products, and operations then run in parallel: demand/cycle versus
-    products/mix versus CCC. Growth-path runs after those packets on scale-up
-    names and writes the horizon, reinvestment-fade, and margin-path labels.
-    Valuation-mix then picks a labeled DCF/relative weight from a Python menu
-    using firm type, peer fit, and the industry packet. The LLM cannot type a
-    percentage. On the FCFF path the assumption architect picks bounded
-    menu labels; the reviewer only accepts or rejects. An independent
-    assumption auditor then re-checks those labels against the ledger and
-    may only revert to classifier baseline. Quant remains Python for
-    WACC, the operating P&L, and FCFF.     Sensitivity adds operational bear/base/bull
-    from the same menus. The writer puts a Python thesis and Street table on
-    the memo. The memo auditor may correct narrative and clip invented
-    tickers; it may not rewrite DCF or WACC.
+    Valuation-router runs immediately after aggregation so out-of-scope banks,
+    insurers, brokers, and REITs stop before spending LLM calls on research
+    nodes. In-scope operating companies fan out to Competitive and Qualitative
+    in parallel, then Industry/macro, company/products, and operations in
+    parallel. Growth-path and Valuation-mix then set scale-up and blend labels
+    before Assumption Architect, Reviewer, Assumption Auditor, Quant,
+    Post-quant, Sensitivity, Writer, and Memo Auditor.
     """
     workflow = StateGraph(EquityResearchState)
     workflow.add_node("aggregator", aggregator_node)
+    workflow.add_node("valuation_router", valuation_router_node)
+    workflow.add_node("research_fanout", _research_fanout_node)
     workflow.add_node("competitive_analyst", competitive_analyst_node)
     workflow.add_node("qualitative_analyst", qualitative_analyst_node)
     workflow.add_node("industry_macro", industry_macro_node)
@@ -57,7 +57,6 @@ def build_research_graph():
     workflow.add_node("operations", operations_node)
     workflow.add_node("growth_path", growth_path_node)
     workflow.add_node("valuation_mix", valuation_mix_node)
-    workflow.add_node("valuation_router", valuation_router_node)
     workflow.add_node("assumption_architect", assumption_architect_node)
     workflow.add_node(
         "valuation_assumption_reviewer",
@@ -72,8 +71,17 @@ def build_research_graph():
     workflow.add_node("unsupported_financial", unsupported_financial_node)
 
     workflow.add_edge(START, "aggregator")
-    workflow.add_edge("aggregator", "competitive_analyst")
-    workflow.add_edge("aggregator", "qualitative_analyst")
+    workflow.add_edge("aggregator", "valuation_router")
+    workflow.add_conditional_edges(
+        "valuation_router",
+        route_valuation_method,
+        {
+            "corporate_fcff": "research_fanout",
+            "unsupported_financial": "unsupported_financial",
+        },
+    )
+    workflow.add_edge("research_fanout", "competitive_analyst")
+    workflow.add_edge("research_fanout", "qualitative_analyst")
     workflow.add_edge(
         ["competitive_analyst", "qualitative_analyst"],
         "industry_macro",
@@ -91,15 +99,7 @@ def build_research_graph():
         "growth_path",
     )
     workflow.add_edge("growth_path", "valuation_mix")
-    workflow.add_edge("valuation_mix", "valuation_router")
-    workflow.add_conditional_edges(
-        "valuation_router",
-        route_valuation_method,
-        {
-            "corporate_fcff": "assumption_architect",
-            "unsupported_financial": "unsupported_financial",
-        },
-    )
+    workflow.add_edge("valuation_mix", "assumption_architect")
     workflow.add_edge("assumption_architect", "valuation_assumption_reviewer")
     workflow.add_edge("valuation_assumption_reviewer", "assumption_auditor")
     workflow.add_edge("assumption_auditor", "quant_analyst")

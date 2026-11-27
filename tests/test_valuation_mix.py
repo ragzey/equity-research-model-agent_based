@@ -241,8 +241,9 @@ class MixAgentTests(unittest.TestCase):
         graph = build_research_graph()
         edges = {(edge.source, edge.target) for edge in graph.get_graph().edges}
         self.assertIn("valuation_mix", graph.nodes)
+        self.assertIn(("aggregator", "valuation_router"), edges)
         self.assertIn(("growth_path", "valuation_mix"), edges)
-        self.assertIn(("valuation_mix", "valuation_router"), edges)
+        self.assertIn(("valuation_mix", "assumption_architect"), edges)
 
 
 if __name__ == "__main__":

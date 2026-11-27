@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict, List, Optional
 
 from ..graphs.desk import ARCHITECT, GROWTH_PATH, REVIEWER, WRITER, make_message
 from ..graphs.state import EquityResearchState
-from ..prompts.desk import GROWTH_PATH_SYSTEM, GROWTH_PATH_USER
 from ..tools.firm_classifier import (
     MATURE_TERMINAL_MARGIN,
     SCALE_TERMINAL_MARGIN,
@@ -19,10 +17,7 @@ from ..tools.firm_classifier import (
 )
 from ..tools.assumption_menus import is_scale_up_lifecycle
 from ..tools.operating_cycle import clip_sales_to_capital, measure_operating_cycle
-from ..tools.web_research import format_web_research, web_research_blob
-from ..utils.llm_client import LLMCallError, chat_json
 from .industry_macro import (
-    _filing_blob,
     _ground_block,
     _ground_narrative,
     _view,
@@ -400,62 +395,7 @@ def growth_path_node(state: EquityResearchState) -> Dict[str, Any]:
             ],
         }
 
-    filing = _filing_blob(state)
-    excerpts = "\n".join(
-        str(item.get("excerpt") or "")
-        for item in (state.get("qualitative_evidence") or [])
-        if isinstance(item, dict)
-    )
-    web_blob = web_research_blob(state)
-    web_prompt = format_web_research(state.get("web_research") or [])
-    industry = state.get("industry_macro_packet") or {}
-    operations = state.get("operations_packet") or {}
-    products = state.get("company_products_packet") or {}
-    ledger_text = "\n".join(
-        part
-        for part in (
-            ledger,
-            filing,
-            excerpts,
-            web_blob,
-            json.dumps(metrics, default=str),
-            json.dumps(industry, default=str),
-            json.dumps(operations, default=str),
-            json.dumps(products, default=str),
-        )
-        if part
-    )
-    allowed = {ticker}
-    for symbol in state.get("competitor_tickers") or []:
-        if str(symbol).strip():
-            allowed.add(str(symbol).strip().upper())
-    payload = chat_json(
-        [
-            {"role": "system", "content": GROWTH_PATH_SYSTEM},
-            {
-                "role": "user",
-                "content": GROWTH_PATH_USER.format(
-                    ticker=ticker,
-                    metrics_json=json.dumps(metrics, indent=2, default=str)[:8000],
-                    metric_ledger=ledger,
-                    industry_json=json.dumps(industry, indent=2, default=str)[:4000],
-                    operations_json=json.dumps(operations, indent=2, default=str)[:4000],
-                    products_json=json.dumps(products, indent=2, default=str)[:4000],
-                    qualitative=(state.get("qualitative_analysis_summary") or "")[:4000],
-                    filing=filing[:8000],
-                    web_research=web_prompt[:8000],
-                ),
-            },
-        ],
-        timeout=90,
-        required=True,
-    )
-    if not payload:
-        raise LLMCallError("Growth-path analyst did not return a JSON object.")
-    packet = normalize_growth_path_packet(
-        payload, ledger_text=ledger_text, allowed_tickers=list(allowed)
-    )
-    packet = overlay_ledger_growth_path(packet, metrics)
+    packet = overlay_ledger_growth_path({}, metrics)
     body = (
         f"{ticker} growth-path: scale {packet['scale_view']['view']}, "
         f"horizon {packet['horizon_view']['view']}, "

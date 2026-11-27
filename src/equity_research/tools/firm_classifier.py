@@ -31,7 +31,7 @@ EPS_LABELS = (
     "basic earnings per share",
     "basiceps",
 )
-UNSUPPORTED_FCFF_SECTORS = {"financial services", "financials"}
+UNSUPPORTED_FCFF_SECTORS = {"financial services", "financials", "real estate"}
 
 # Scale-up: last year's P&L is not the firm the market is pricing.
 SCALEUP_PS_THRESHOLD = 15.0

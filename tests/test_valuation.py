@@ -148,6 +148,14 @@ class ClassifierTests(unittest.TestCase):
         )
         self.assertFalse(result["fcff_supported"])
 
+    def test_real_estate_reit_firm_is_out_of_scope(self):
+        result = classify_firm_and_adjust_assumptions(
+            50_000_000_000,
+            sample_income_statement(),
+            {"sector": "Real Estate", "industry": "REIT—Industrial"},
+        )
+        self.assertFalse(result["fcff_supported"])
+
 
 class ValuationTests(unittest.TestCase):
     def test_zero_debt_wacc_equals_cost_of_equity(self):

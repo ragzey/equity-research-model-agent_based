@@ -16,8 +16,9 @@ from ..tools.firm_classifier import (
     MAX_HIGH_GROWTH_RATE,
     MAX_HIGH_GROWTH_YEARS,
     MIN_HIGH_GROWTH_YEARS,
+    SCALEUP_STRETCH_RATE,
 )
-from ..tools.assumption_menus import clip_terminal_growth
+from ..tools.assumption_menus import clip_terminal_growth, is_scale_up_lifecycle
 from ..tools.operating_cycle import clip_sales_to_capital
 from ..tools.valuation import calculate_wacc, perform_3stage_dcf_valuation
 
@@ -205,6 +206,12 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
     )
     bounds = assumptions.get("high_growth_rate_bounds") or [0.0, 0.40]
     band_low, band_high = float(bounds[0]), float(bounds[1])
+    scale_view = str(
+        ((state.get("growth_path_packet") or {}).get("scale_view") or {}).get("view")
+        or ""
+    ).strip().lower()
+    if is_scale_up_lifecycle(assumptions.get("firm_type")) and scale_view == "still_ramping":
+        band_high = max(band_high, SCALEUP_STRETCH_RATE)
     high_growth_rate = min(max(high_growth_rate, band_low), band_high)
     if not 0.0 <= high_growth_rate <= MAX_HIGH_GROWTH_RATE:
         raise ValueError(

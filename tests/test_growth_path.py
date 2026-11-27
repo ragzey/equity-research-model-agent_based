@@ -186,7 +186,7 @@ class GrowthPathMenuTests(unittest.TestCase):
 
 
 class GrowthPathNodeTests(unittest.TestCase):
-    @patch("equity_research.agents.growth_path.chat_json")
+    @patch("equity_research.utils.llm_client.chat_json")
     def test_mature_name_does_not_call_the_llm(self, mock_chat):
         state = initial_state("TPR", "2026")
         state.update(
@@ -216,30 +216,59 @@ class GrowthPathNodeTests(unittest.TestCase):
             result["growth_path_packet"]["scale_view"]["view"], "not_applicable"
         )
 
-    @patch("equity_research.agents.growth_path.chat_json")
-    def test_scale_up_node_keeps_python_path_labels(self, mock_chat):
-        mock_chat.return_value = {
-            "scale_view": {"view": "stretched", "evidence": "made up TAM of $500bn"},
-            "horizon_view": {"view": "compress", "evidence": "invented"},
-            "reinvestment_path": {"view": "harvest", "evidence": "invented"},
-            "margin_path": {"view": "current", "evidence": "invented"},
-            "narrative": "made up TAM of $500bn",
-        }
+    @patch("equity_research.utils.llm_client.chat_json")
+    def test_scale_up_node_builds_python_path_without_calling_llm(self, mock_chat):
         result = growth_path_node(_scale_up_state())
         packet = result["growth_path_packet"]
-        mock_chat.assert_called_once()
+        mock_chat.assert_not_called()
         self.assertEqual(packet["scale_view"]["view"], "still_ramping")
         self.assertEqual(packet["horizon_view"]["view"], "extend")
         self.assertEqual(packet["reinvestment_path"]["view"], "fade")
         self.assertEqual(packet["margin_path"]["view"], "scale")
-        self.assertNotIn("500bn", packet.get("narrative") or "")
+        self.assertTrue(packet.get("narrative"))
 
-    def test_graph_runs_growth_path_before_the_router(self):
+    @patch("equity_research.agents.quant.fetch_ten_year_treasury_yield", return_value=0.045)
+    def test_quant_preserves_approved_scale_up_stretch_growth(self, _rf):
+        from equity_research.agents.quant import quant_analyst_node
+
+        state = _scale_up_state()
+        state["income_statement"][datetime(2025, 12, 31)]["Interest Expense"] = 5_000_000.0
+        state["balance_sheet"] = {
+            datetime(2025, 12, 31): {
+                "Total Debt": 100_000_000.0,
+                "Cash And Cash Equivalents": 200_000_000.0,
+            }
+        }
+        state["market_info"] = {
+            "currentPrice": 55.0,
+            "sharesOutstanding": 1_000_000_000.0,
+            "beta": 1.4,
+            "sector": "Communication Services",
+            "industry": "Internet Content",
+        }
+        state["dcf_overrides"] = {
+            "high_growth_rate": 0.80,
+            "high_growth_years": 10,
+            "terminal_margin": 0.18,
+            "sales_to_capital": 1.30,
+            "stable_sales_to_capital": 2.0,
+            "terminal_growth_rate": 0.035,
+            "company_specific_risk_premium": 0.0,
+        }
+        result = quant_analyst_node(state)
+        applied = result["valuation_summary"]["applied_dcf_assumptions"]
+        self.assertAlmostEqual(applied["high_growth_rate"], 0.80)
+
+    def test_graph_runs_router_early_and_growth_path_before_architect(self):
         graph = build_research_graph()
         edges = {(edge.source, edge.target) for edge in graph.get_graph().edges}
         self.assertIn("growth_path", graph.nodes)
+        self.assertIn(("aggregator", "valuation_router"), edges)
+        self.assertIn(("valuation_router", "unsupported_financial"), edges)
+        self.assertNotIn(("aggregator", "competitive_analyst"), edges)
+        self.assertNotIn(("aggregator", "qualitative_analyst"), edges)
         self.assertIn(("growth_path", "valuation_mix"), edges)
-        self.assertIn(("valuation_mix", "valuation_router"), edges)
+        self.assertIn(("valuation_mix", "assumption_architect"), edges)
         self.assertIn(("operations", "growth_path"), edges)
 
 

@@ -799,7 +799,7 @@ def _scope_note(valuation_method: str) -> str:
 ## Scope
 
 This pipeline values non-financial operating companies with WACC and three-stage
-FCFF. Banks, insurers, brokers, and other financial firms are out of scope.
+FCFF. Banks, insurers, brokers, REITs, and other financial or real-estate firms are out of scope.
 """
 
 

@@ -244,31 +244,16 @@ class OperationsPacketTests(unittest.TestCase):
         self.assertEqual(packet["cash_conversion"]["view"], "insufficient")
         self.assertEqual(packet["reinvestment"]["view"], "insufficient")
 
-    @patch("equity_research.agents.operations.chat_json")
+    @patch("equity_research.utils.llm_client.chat_json")
     def test_operations_node_writes_packet(self, mock_chat):
-        mock_chat.return_value = {
-            "cash_conversion": {
-                "view": "lengthening",
-                "evidence": "Python cash-conversion view is lengthening.",
-            },
-            "working_capital": {
-                "view": "absorbing",
-                "evidence": "Python working-capital view is absorbing.",
-            },
-            "reinvestment": {
-                "view": "heavy",
-                "evidence": "Python reinvestment view is heavy.",
-            },
-            "narrative": "Python working-capital view is absorbing.",
-        }
         result = operations_node(_bundle_state())
         packet = result["operations_packet"]
         self.assertEqual(packet["working_capital"]["view"], "absorbing")
         self.assertIsNotNone(packet["metrics"]["ccc_days"])
-        mock_chat.assert_called_once()
-        self.assertTrue(mock_chat.call_args.kwargs.get("required"))
+        self.assertTrue(packet.get("narrative"))
+        mock_chat.assert_not_called()
 
-    @patch("equity_research.agents.operations.chat_json")
+    @patch("equity_research.utils.llm_client.chat_json")
     def test_financial_firm_skips_llm_and_ccc(self, mock_chat):
         state = initial_state("JPM", "2026")
         state["is_financial"] = True
@@ -462,11 +447,12 @@ class GraphWiringTests(unittest.TestCase):
         edges = {(edge.source, edge.target) for edge in graph.get_graph().edges}
         self.assertIn("operations", graph.nodes)
         self.assertIn("growth_path", graph.nodes)
+        self.assertIn(("aggregator", "valuation_router"), edges)
         self.assertIn(("operations", "growth_path"), edges)
         self.assertIn(("industry_macro", "growth_path"), edges)
         self.assertIn(("company_products", "growth_path"), edges)
         self.assertIn(("growth_path", "valuation_mix"), edges)
-        self.assertIn(("valuation_mix", "valuation_router"), edges)
+        self.assertIn(("valuation_mix", "assumption_architect"), edges)
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ def unsupported_financial_node(state: EquityResearchState) -> Dict[str, Any]:
     """Stop without inventing an FCFF or bank model for financial firms."""
     message = (
         "This pipeline values non-financial operating companies with WACC and "
-        "three-stage FCFF. Banks, insurers, brokers, and other financial firms "
-        "are out of scope."
+        "three-stage FCFF. Banks, insurers, brokers, REITs, and other financial "
+        "or real-estate firms are out of scope."
     )
     summary = dict(state.get("valuation_summary") or {})
     summary.update({"valuation_method": "unsupported_financial"})

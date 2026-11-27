@@ -2,23 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict, List, Optional
 
 from ..graphs.desk import ARCHITECT, OPERATIONS, REVIEWER, WRITER, make_message
 from ..graphs.state import EquityResearchState
-from ..prompts.desk import OPERATIONS_SYSTEM, OPERATIONS_USER
 from ..tools.firm_classifier import classify_firm_and_adjust_assumptions
 from ..tools.operating_cycle import (
     measure_operating_cycle,
     operating_cycle_ledger,
 )
-from ..utils.llm_client import LLMCallError, chat_json
 from .industry_macro import (
     _clip_view,
     _evidence,
-    _filing_blob,
     _ground_block,
     _ground_narrative,
 )
@@ -188,42 +184,17 @@ def operations_node(state: EquityResearchState) -> Dict[str, Any]:
         classifier_sales_to_capital=classifier_stc,
     )
     metric_ledger = operating_cycle_ledger(metrics)
-    filing = _filing_blob(state)
-    excerpts = "\n".join(
-        str(item.get("excerpt") or "")
-        for item in (state.get("qualitative_evidence") or [])
-        if isinstance(item, dict)
-    )
-    ledger_text = "\n".join(part for part in (metric_ledger, filing, excerpts) if part)
-    payload = chat_json(
-        [
-            {"role": "system", "content": OPERATIONS_SYSTEM},
-            {
-                "role": "user",
-                "content": OPERATIONS_USER.format(
-                    ticker=ticker,
-                    metrics_json=json.dumps(metrics, indent=2, default=str)[:6000],
-                    metric_ledger=metric_ledger or "n/a",
-                    qualitative=(state.get("qualitative_analysis_summary") or "")[:4000],
-                    filing=filing[:8000],
-                ),
-            },
-        ],
-        timeout=90,
-        required=True,
-    )
-    if not payload:
-        raise LLMCallError("Operations analyst did not return a JSON object.")
     packet = normalize_operations_packet(
-        payload,
+        {},
         metrics,
-        ledger_text=ledger_text,
+        ledger_text=metric_ledger,
         allowed_tickers=[ticker],
     )
     narrative = (
-        packet.get("narrative")
+        " ".join(line.strip() for line in metric_ledger.splitlines() if line.strip())
         or "Operations evidence was limited to Python working-capital arithmetic."
     )
+    packet["narrative"] = narrative
     body = (
         f"{ticker} operations packet: CCC {packet['cash_conversion']['view']}, "
         f"WC {packet['working_capital']['view']}, reinvestment "

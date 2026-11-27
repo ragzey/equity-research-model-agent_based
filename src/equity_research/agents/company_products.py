@@ -28,10 +28,6 @@ from ..tools.web_research import (
     web_research_blob,
 )
 from ..utils.llm_client import LLMCallError, chat_json
-from ..graphs.desk import ARCHITECT, COMPANY_PRODUCTS, REVIEWER, WRITER, make_message
-from ..graphs.state import EquityResearchState
-from ..prompts.desk import COMPANY_PRODUCTS_SYSTEM, COMPANY_PRODUCTS_USER
-from ..utils.llm_client import LLMCallError, chat_json
 
 logger = logging.getLogger("CompanyProductsAnalyst")
 

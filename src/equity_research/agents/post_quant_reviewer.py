@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Literal
 
 from ..graphs.state import EquityResearchState
 
-MAX_REVISIONS = 3
+MAX_REVISIONS = 1
 TERMINAL_VALUE_WARNING_THRESHOLD = 0.85
 
 
