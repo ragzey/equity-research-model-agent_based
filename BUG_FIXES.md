@@ -1,7 +1,34 @@
 # Bug Fixes & Model Updates Log
 
 **Last Updated:** 2026-11-28  
-**Tests:** 235 unit tests passing (`python -m unittest discover -s tests -q`)
+**Tests:** 246 unit tests passing (`python -m unittest discover -s tests -q`)
+
+---
+
+## Update 4 — True Diluted Shares, Stock-Based Compensation (SBC) & Buyback Analytics
+
+### What Was Wrong
+- Previously, `quant.py` read Yahoo's basic `sharesOutstanding` and labeled it **"Diluted shares"** in the research memo, even though Yahoo's `sharesOutstanding` excludes unvested RSUs, employee stock options, and convertible/dual-class share overhang.
+- Additionally, the pipeline pulled the cash-flow statement but never surfaced **Stock-Based Compensation (`SBC`) as a % of revenue**, **share buyback coverage vs. SBC**, or **historical diluted share count trend (`net_share_cagr`)**—leaving analysts blind to heavy dilution on software/growth stocks.
+- **No Double-Counting Principle:** Because GAAP Operating Income (`EBIT`) already deducts ongoing SBC under `ASC 718` and the model's unlevered `FCFF = NOPAT − ΔRevenue / STC` never adds SBC back, future SBC grants are already accounted for in the cash-flow numerator. Penalizing future FCFF a second time (or adding back SBC as "free cash") would violate valuation consistency; the correct systematic fix is using **true diluted shares** for existing overhang while auditing SBC burden and buybacks transparently.
+
+### What Changed
+- **New pure-Python module `src/equity_research/tools/share_dilution.py`:**
+  - `resolve_diluted_shares()`: Resolves current fully diluted shares by checking Yahoo `sharesOutstanding`, `impliedSharesOutstanding` (when consistent with `marketCap / price` or within `1.35×`), and the latest statement `Diluted Average Shares` (preferring newest-quarter TTM `diluted_shares`, with a `1.35×` stock-split guardrail so stale pre-split rows never corrupt valuation).
+  - `measure_share_dilution()`: Parses `Stock Based Compensation`, `Repurchase Of Capital Stock`, and `Issuance Of Capital Stock` from the cash-flow statement; calculates `sbc_to_revenue`, `sbc_to_ebit`, `high_sbc_flag` (`≥ 5%` of revenue), `buyback_yield`, `buybacks_cover_sbc`, and multi-year `net_share_cagr` (with `[0.60×, 1.50×]` single-year split-jump protection) to classify `dilution_regime` (`net_diluter`, `net_repurchaser`, `neutral`, or `insufficient`).
+- **TTM & SEC fallback support (`ttm.py`, `sec_facts.py`):**
+  - `ttm.py`: Stores the single newest quarter's `diluted_shares` (never summed across quarters) on `ttm_financials.income_anchor`.
+  - `sec_facts.py`: Extracts `Stock Based Compensation`, `Repurchase Of Capital Stock`, and `Diluted Average Shares` (`WeightedAverageNumberOfDilutedSharesOutstanding`) in SEC XBRL `companyfacts` fallbacks.
+- **Quant, Reviewer & Memo Disclosures (`quant.py`, `post_quant_reviewer.py`, `report_pack.py`, `writer.py`):**
+  - `quant.py`: Uses `resolve_diluted_shares()` for `market_cap`, WACC, per-share DCF, and `base_eps`, and records `share_dilution` metrics + diluted share provenance on `valuation_summary`.
+  - `post_quant_reviewer.py`: Emits a non-blocking `HIGH_SBC_BURDEN` warning when `SBC ≥ 5%` of revenue without blocking math verification.
+  - `report_pack.py` & `writer.py`: Added a `Share count, SBC & buybacks` row in the Assumption Register, conditional `SBC % of revenue` and `Historical share change (CAGR)` rows in Key Data, `Diluted shares basis` in Appendix A, and a clear no-double-counting SBC note in Methodology Limitations.
+- **Tests (`tests/test_share_dilution.py`):** Added 11 unit tests covering diluted-share selection, dual-class implied shares (without false multi-class overhang), split guardrails, cached ISO date-string CAGR & negative-SBC clamping, high-SBC diluters vs. net repurchasers, SEC XBRL extraction, Quant integration, Reviewer warnings, and report-pack disclosures.
+
+### Academic & Practitioner References
+1. **Aswath Damodaran (NYU Stern), *Investment Valuation: Tools and Techniques for Determining the Value of Any Asset*, 3rd ed. (Wiley, 2012) & NYU Stern Valuation Notes ([https://pages.stern.nyu.edu/~adamodar/](https://pages.stern.nyu.edu/~adamodar/)):** Establishes the separation between **past grants** (existing equity overhang captured in diluted shares / option value) and **future grants** (treated as an ongoing operating expense inside EBIT/FCFF) so stock-based compensation is neither ignored nor double-counted.
+2. **Michael J. Mauboussin & Dan Callahan (Morgan Stanley Counterpoint Global), *Stock-Based Compensation: Unpacking the Issues* (2023):** Demonstrates why SBC is a real economic expense that should remain deducted in free cash flow alongside fully diluted share counts, and highlights the distinction between buybacks that genuinely return capital versus buybacks that merely offset SBC dilution.
+3. **CFA Institute, *Equity Asset Valuation*, 4th ed. (Wiley, 2020):** Recommends valuing per-share equity on a fully diluted share basis and maintaining capital-return consistency in unlevered FCFF DCF models without double-counting future share repurchases.
 
 ---
 
@@ -115,7 +142,6 @@
 
 ## Deferred for Future Discussion (Judgmental Valuation Changes)
 The following items remain deferred for separate design review:
-- Stock-based compensation (SBC) / share dilution and buybacks
 - R&D / intangible reinvestment adjustments
 - Streamlining overlapping AI research calls and relaxing exact-substring quote checks
 - International / non-US tax rates and country risk premiums

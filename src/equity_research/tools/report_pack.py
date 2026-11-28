@@ -337,6 +337,48 @@ def _assumption_rows(
     base_period_label = str(applied.get("base_period") or "").strip()
     base_period_basis = str(applied.get("base_period_basis") or "annual").strip().lower()
     bs_basis = str(inputs.get("balance_sheet_basis") or "Annual balance sheet").strip()
+
+    dilution = summary.get("share_dilution") or {}
+    diluted_shares = _finite(dilution.get("diluted_shares") or inputs.get("shares_outstanding"))
+    overhang_pct = _finite(dilution.get("overhang_pct") if dilution else inputs.get("diluted_overhang_pct"))
+    diluted_source = str(
+        dilution.get("diluted_shares_source")
+        or inputs.get("diluted_shares_source")
+        or "yahoo_basic_sharesOutstanding"
+    )
+    sbc_rev = _finite(dilution.get("sbc_to_revenue"))
+    buyback_yield = _finite(dilution.get("buyback_yield"))
+    buybacks_cover = dilution.get("buybacks_cover_sbc")
+    net_cagr = _finite(dilution.get("net_share_cagr"))
+    regime = str(dilution.get("dilution_regime") or "insufficient")
+
+    share_val_bits = [f"{_fmt_shares(diluted_shares)} diluted"]
+    if overhang_pct is not None and overhang_pct > 0.0005:
+        share_val_bits[0] += f" (+{overhang_pct:.1%} vs basic)"
+    if sbc_rev is not None:
+        share_val_bits.append(f"SBC {sbc_rev:.1%} rev")
+    if net_cagr is not None:
+        share_val_bits.append(f"{net_cagr:+.1%}/yr share CAGR")
+
+    share_just_bits = [f"Share count basis: {diluted_source}."]
+    if sbc_rev is not None:
+        sbc_note = f"Latest annual SBC is {sbc_rev:.1%} of revenue"
+        if buybacks_cover is True:
+            sbc_note += " (share buybacks exceed annual SBC)"
+        elif buybacks_cover is False:
+            sbc_note += " (share buybacks are below annual SBC)"
+        if buyback_yield is not None and buyback_yield > 0:
+            sbc_note += f"; buyback yield {buyback_yield:.1%}"
+        share_just_bits.append(sbc_note + ".")
+    if net_cagr is not None:
+        share_just_bits.append(
+            f"Historical diluted share count changed {net_cagr:+.1%}/yr ({regime.replace('_', ' ')})."
+        )
+    share_just_bits.append(
+        "GAAP EBIT already deducts ongoing Stock-Based Compensation (ASC 718), "
+        "so FCFF is not double-penalized; existing RSU/option overhang is captured in diluted shares."
+    )
+
     rows.extend(
         [
         {
@@ -357,6 +399,12 @@ def _assumption_rows(
                 if base_period_basis == "ttm"
                 else "Annual financial statements"
             ),
+        },
+        {
+            "item": "Share count, SBC & buybacks",
+            "value": "; ".join(share_val_bits),
+            "justification": " ".join(share_just_bits),
+            "source": "Python share dilution (statements & cash flow)",
         },
         {
             "item": "High-growth rate",
@@ -632,6 +680,21 @@ def _key_data_rows(pack: Dict[str, Any]) -> List[Dict[str, str]]:
         {"label": "Enterprise value (market)", "value": _fmt_millions(pack.get("market_ev"))},
         {"label": "Net debt / (cash)", "value": _fmt_millions(pack.get("net_debt"))},
         {"label": "Diluted shares", "value": _fmt_shares(pack.get("shares_outstanding"))},
+        *(
+            [{"label": "SBC % of revenue", "value": _fmt_pct(pack.get("sbc_to_revenue"), 1)}]
+            if _finite(pack.get("sbc_to_revenue")) is not None
+            else []
+        ),
+        *(
+            [
+                {
+                    "label": "Historical share change (CAGR)",
+                    "value": f"{float(pack['net_share_cagr']):+.1%}/yr",
+                }
+            ]
+            if _finite(pack.get("net_share_cagr")) is not None
+            else []
+        ),
         {"label": "52-week range (Yahoo)", "value": range_text},
         {"label": "WACC", "value": _fmt_pct(pack.get("wacc"))},
         {"label": "Cost of equity", "value": _fmt_pct(pack.get("cost_of_equity"))},
@@ -768,6 +831,10 @@ def build_report_pack(state: Dict[str, Any]) -> Dict[str, Any]:
         "market_ev": market_ev,
         "net_debt": debt - cash,
         "shares_outstanding": shares,
+        "share_dilution": summary.get("share_dilution") or {},
+        "sbc_to_revenue": _finite((summary.get("share_dilution") or {}).get("sbc_to_revenue")),
+        "net_share_cagr": _finite((summary.get("share_dilution") or {}).get("net_share_cagr")),
+        "dilution_regime": (summary.get("share_dilution") or {}).get("dilution_regime"),
         "peer_median_ev_ebitda": peer_median,
         "fifty_two_week_low": fifty_low,
         "fifty_two_week_high": fifty_high,

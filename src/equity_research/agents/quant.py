@@ -20,6 +20,7 @@ from ..tools.firm_classifier import (
 )
 from ..tools.assumption_menus import clip_terminal_growth, is_scale_up_lifecycle
 from ..tools.operating_cycle import clip_sales_to_capital
+from ..tools.share_dilution import measure_share_dilution, resolve_diluted_shares
 from ..tools.valuation import calculate_wacc, perform_3stage_dcf_valuation
 
 logger = logging.getLogger("QuantAnalyst")
@@ -219,17 +220,20 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         stock = yf.Ticker(ticker)
         info = {**info, **(stock.info or {})}
     share_price = _latest_market_price(stock, info)
-    shares_outstanding = info.get("sharesOutstanding")
     beta = info.get("beta")
-    if shares_outstanding is None or float(shares_outstanding) <= 0:
-        raise ValueError("Positive shares outstanding are required for WACC and per-share DCF.")
     if beta is None:
         raise ValueError("Beta is unavailable; provide a reviewed beta before running CAPM.")
-    shares = float(shares_outstanding)
+    ttm_financials = state.get("ttm_financials")
+    share_info = resolve_diluted_shares(
+        info,
+        income_statement,
+        ttm_financials=ttm_financials,
+        share_price=share_price,
+    )
+    shares = float(share_info["shares"])
     beta_value = float(beta)
     market_cap = share_price * shares
 
-    ttm_financials = state.get("ttm_financials")
     risk_free_rate = fetch_ten_year_treasury_yield()
     assumptions = classify_firm_and_adjust_assumptions(
         market_cap, income_statement, info, ttm_financials=ttm_financials
@@ -399,12 +403,24 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         interest_expense=float(interest_expense or 0.0),
     )
 
+    share_dilution = measure_share_dilution(
+        income_statement,
+        state.get("cash_flow_statement"),
+        base_revenue=base_revenue,
+        base_ebit=base_ebit,
+        market_cap=market_cap,
+        share_info=share_info,
+    )
+
     summary = dict(state.get("valuation_summary") or {})
     summary.update(
         {
             "valuation_date_inputs": {
                 "share_price": share_price,
                 "shares_outstanding": shares,
+                "basic_shares_outstanding": share_info["basic_shares"],
+                "diluted_overhang_pct": share_info["overhang_pct"],
+                "diluted_shares_source": share_info["source"],
                 "market_cap": market_cap,
                 "beta": beta_value,
                 "risk_free_rate": risk_free_rate,
@@ -424,6 +440,7 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
             "operating_cycle": (
                 (state.get("operations_packet") or {}).get("metrics") or {}
             ),
+            "share_dilution": share_dilution,
             "applied_dcf_assumptions": {
                 "base_revenue": base_revenue,
                 "base_ebit": base_ebit,

@@ -154,6 +154,28 @@ def post_quant_reviewer_node(state: EquityResearchState) -> Dict[str, Any]:
                 )
             )
 
+        dilution = summary.get("share_dilution") or {}
+        sbc_pct = dilution.get("sbc_to_revenue")
+        if dilution.get("high_sbc_flag") and sbc_pct is not None:
+            cagr = dilution.get("net_share_cagr")
+            cagr_note = (
+                f" Historical diluted share CAGR is {float(cagr):+.1%}/yr."
+                if cagr is not None
+                else ""
+            )
+            findings.append(
+                _finding(
+                    "warning",
+                    "HIGH_SBC_BURDEN",
+                    (
+                        f"Stock-based compensation is {float(sbc_pct):.1%} of revenue "
+                        "(>= 5%). Ongoing SBC is already deducted inside GAAP EBIT "
+                        "and existing overhang is reflected in diluted shares, so FCFF "
+                        f"is not double-counted; review dilution trends carefully.{cagr_note}"
+                    ),
+                )
+            )
+
     errors = [finding for finding in findings if finding["severity"] == "error"]
     retryable = errors and all(finding["retryable"] for finding in errors)
     revision_count = int(state.get("revision_count") or 0)

@@ -664,6 +664,13 @@ def _wacc_appendix(summary: Dict[str, Any], state: EquityResearchState) -> str:
         "terminal_cost_of_equity"
     )
     terminal_wacc = applied.get("terminal_wacc") or wacc_block.get("terminal_wacc")
+    diluted_source = inputs.get("diluted_shares_source") or "yahoo_basic_sharesOutstanding"
+    overhang = float(inputs.get("diluted_overhang_pct") or 0.0)
+    diluted_basis = (
+        f"{diluted_source} (+{overhang:.1%} vs basic)"
+        if overhang > 0.0005
+        else str(diluted_source)
+    )
     return f"""- Risk-free rate: {_fmt_percent(inputs.get("risk_free_rate"))}
 - Beta: {_fmt_number(inputs.get("beta"))}
 - Equity risk premium: {_fmt_percent(inputs.get("market_equity_risk_premium"))}
@@ -676,6 +683,7 @@ def _wacc_appendix(summary: Dict[str, Any], state: EquityResearchState) -> str:
 - Equity weight: {_fmt_percent(wacc_block.get("weight_equity"))}
 - Debt weight (book debt proxy): {_fmt_percent(wacc_block.get("weight_debt"))}
 - Balance sheet basis (debt & cash): {inputs.get("balance_sheet_basis", "Annual balance sheet")}
+- Diluted shares basis: {diluted_basis}
 - WACC: {_fmt_percent(state.get("discount_rate"))}
 - Terminal beta (mature fade, 0.80–1.20): {_fmt_number(terminal_beta)}
 - Terminal cost of equity: {_fmt_percent(terminal_ke)}
@@ -1220,6 +1228,7 @@ WACC and perpetuity growth still matter (grid below). Operating bull/bear is the
 - Terminal-value concentration and scenario sensitivity require analyst review.
 - The 12-month price target rolls today's fair value forward at the cost of equity; dated catalysts above test whether that path is on track, they do not replace it.
 - Model EPS holds last-reported interest constant and uses the statutory tax rate; it is not a GAAP or Street estimate.
+- Ongoing Stock-Based Compensation (SBC) is already expensed inside GAAP EBIT (ASC 718) and is not added back to FCFF; existing RSU/option overhang is captured via the current diluted share count to prevent double-counting.
 - Street targets and forward EPS come from Yahoo analyst fields on the ledger; they are not invented and they do not replace the DCF.
 - Operating bull/bear cases only use menu labels on the evidence-gated allow-list; the published rating is the accepted base path.
 - The FCFF framework is not used for financial-services firms.

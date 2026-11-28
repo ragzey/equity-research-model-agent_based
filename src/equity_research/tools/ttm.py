@@ -37,6 +37,12 @@ EPS_LABELS = (
     "basic earnings per share",
     "basiceps",
 )
+DILUTED_SHARES_LABELS = (
+    "diluted average shares",
+    "dilutedaverageshares",
+    "weighted average diluted shares",
+    "diluted shares",
+)
 DEBT_LABELS = ("total debt",)
 CURRENT_DEBT_LABELS = ("current debt", "current debt and capital lease obligation")
 LONG_DEBT_LABELS = (
@@ -192,6 +198,7 @@ def build_ttm_income_anchor(
     )
 
     newest_period = by_date[newest_date][0]
+    newest_diluted_shares = _value_for_labels(top4_rows[0], DILUTED_SHARES_LABELS)
     return {
         "period": newest_period,
         "period_label": f"TTM (ending {newest_date.isoformat()})",
@@ -203,6 +210,7 @@ def build_ttm_income_anchor(
         "net_income": total_ni,
         "interest_expense": total_interest,
         "reported_eps": total_eps,
+        "diluted_shares": newest_diluted_shares,
     }
 
 

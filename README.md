@@ -86,7 +86,7 @@ Corporate bonds trade over-the-counter, so the pipeline uses a hybrid cost-of-de
 ├── data/damodaran_spreads.json  # Dated synthetic credit rating spread table
 ├── gui_templates/ & gui_static/ # Local dashboard frontend
 ├── outputs/reports/             # Generated Markdown, PDF, and GUI JSON files (gitignored)
-├── tests/                       # Unit test suite (235 tests)
+├── tests/                       # Unit test suite (246 tests)
 └── src/equity_research/
     ├── agents/                  # LangGraph nodes (Aggregator, research agents, Quant, Writer, Auditors)
     ├── graphs/                  # Shared state ledger, desk handoffs, and compiled StateGraph
@@ -156,7 +156,8 @@ $env:PYTHONPATH = "$PWD\src"
 
 For full file-by-file details, see [`BUG_FIXES.md`](BUG_FIXES.md). Historical build logs are kept in [`FINAL_MODEL.md`](FINAL_MODEL.md), [`PROJECT_LOG.md`](PROJECT_LOG.md), [`WORK_LOG.md`](WORK_LOG.md), and [`IMPLEMENTATION_LOG.md`](IMPLEMENTATION_LOG.md).
 
-### Recent Fixes & Updates (235 Tests Passing)
+### Recent Fixes & Updates (246 Tests Passing)
+- **True diluted shares, SBC burden & buyback analytics (`share_dilution.py`, `ttm.py`, `sec_facts.py`, `quant.py`, `post_quant_reviewer.py`, `report_pack.py`, `writer.py`):** Replaced Yahoo's basic `sharesOutstanding` with split-guarded fully diluted shares (incorporating latest-quarter/annual `Diluted Average Shares` and `impliedSharesOutstanding`), tracks `SBC % of revenue`, buyback coverage, and multi-year diluted share CAGR, and flags `HIGH_SBC_BURDEN` (`≥ 5%` of revenue) while preserving GAAP EBIT SBC deduction to prevent double-counting. Grounded in Aswath Damodaran (*Investment Valuation*, NYU Stern: [pages.stern.nyu.edu/~adamodar/](https://pages.stern.nyu.edu/~adamodar/)), Mauboussin & Callahan (*Stock-Based Compensation: Unpacking the Issues*, 2023), and CFA Institute (*Equity Asset Valuation*, 4th ed.) — full citations in [`BUG_FIXES.md`](BUG_FIXES.md).
 - **Trailing Twelve Months (TTM) Year-0 baseline (`ttm.py`, `market_api.py`, `firm_classifier.py`, `quant.py`):** When Yahoo provides four complete, consecutive quarters newer than the latest annual 10-K, DCF Year-0 flows (`Revenue`, `EBIT`, `Net Income`, `Interest`, `EPS`), operating margin, and `P/S` now use TTM and Net Debt uses the single latest quarter snapshot, while multi-year CAGR and `operating_cycle.py` stay on clean annual history. Grounded in Damodaran (*Investment Valuation* / *The Dark Side of Valuation*), CFA Institute (*Equity Asset Valuation*, 4th ed.), and Rosenbaum & Pearl (*Investment Banking*, 3rd ed.) — full citations in [`BUG_FIXES.md`](BUG_FIXES.md).
 - **Economy-linked Terminal WACC (`quant.py`, `report_pack.py`, `writer.py`):** Replaced the hardcoded `8.0%` terminal WACC cap (`TERMINAL_WACC_TARGET`) with a mature-beta fade (pulling beta halfway toward `1.0`, clamped to `0.80–1.20`), fading temporary size/company-specific premia, and recalculating terminal WACC from live `^TNX`, ERP, and after-tax Cost of Debt (floored at `g + 200 bp`). Grounded in Aswath Damodaran (*Investment Valuation*, Ch. 12, NYU Stern: [pages.stern.nyu.edu/~adamodar/](https://pages.stern.nyu.edu/~adamodar/)), Blume (*Journal of Finance*, 1975), and McKinsey (*Valuation*, 7th ed.) — full citations in [`BUG_FIXES.md`](BUG_FIXES.md).
 - **Scale-up stretch growth bug (`quant.py`):** Fixed a silent clamp that chopped approved `Scale-up High-Growth` (`still_ramping`) 80% stretch growth rates back down to the 50% base cap.

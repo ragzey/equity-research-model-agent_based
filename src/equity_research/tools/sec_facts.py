@@ -60,10 +60,19 @@ CASHFLOW_CONCEPTS: Dict[str, Tuple[str, ...]] = {
         "PaymentsToAcquirePropertyPlantAndEquipment",
         "PaymentsToAcquireProductiveAssets",
     ),
+    "Stock Based Compensation": (
+        "ShareBasedCompensation",
+        "AllocatedShareBasedCompensationExpense",
+    ),
+    "Repurchase Of Capital Stock": (
+        "PaymentsForRepurchaseOfCommonStock",
+        "PaymentsForRepurchaseOfEquity",
+    ),
 }
 
 _USD_UNIT_KEYS = ("USD", "usd")
 _SHARE_UNIT_KEYS = ("USD/shares", "USD/share", "pure")
+_SHARE_COUNT_UNIT_KEYS = ("shares", "SHARES")
 
 
 def _annual_points(fact: Any, unit_keys: Sequence[str] = _USD_UNIT_KEYS) -> Dict[int, float]:
@@ -169,6 +178,14 @@ def statements_from_companyfacts(payload: Dict[str, Any]) -> Optional[Dict[str, 
         mapped = _to_period_map(eps, years)
         if mapped:
             income["Diluted EPS"] = mapped
+    diluted_shares = _best_series(
+        gaap,
+        ("WeightedAverageNumberOfDilutedSharesOutstanding",),
+        unit_keys=_SHARE_COUNT_UNIT_KEYS,
+    )
+    mapped_shares = _to_period_map(diluted_shares, years)
+    if mapped_shares:
+        income["Diluted Average Shares"] = mapped_shares
     if "Total Revenue" not in income:
         return None
     balance = _statement_from_concepts(gaap, BALANCE_CONCEPTS, years)
@@ -182,6 +199,7 @@ def statements_from_companyfacts(payload: Dict[str, Any]) -> Optional[Dict[str, 
         "cash_flow_statement": cash_flow,
         "statement_source": "sec_companyfacts",
         "fiscal_years": years,
+        "schema_version": 2,
     }
 
 
@@ -192,7 +210,11 @@ def fetch_companyfacts_statements(ticker: str) -> Optional[Dict[str, Any]]:
         logger.warning("No CIK for %s; cannot use SEC companyfacts fallback.", ticker)
         return None
     cached = cache_get("sec_facts_statements", cik, TTL_SEC)
-    if isinstance(cached, dict) and cached.get("income_statement"):
+    if (
+        isinstance(cached, dict)
+        and cached.get("income_statement")
+        and int(cached.get("schema_version") or 1) >= 2
+    ):
         logger.info("Using cached SEC companyfacts statements for CIK %s", cik)
         return cached
     try:

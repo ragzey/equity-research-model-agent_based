@@ -195,10 +195,17 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
     clean_ticker = ticker.strip().upper()
     listed = resolve_listed_symbol(clean_ticker) or clean_ticker
     cached = cache_get("yahoo_statements", listed, TTL_STATEMENTS)
+    ttm_cached = cached.get("ttm_financials") if isinstance(cached, dict) else None
+    ttm_has_schema = (
+        not isinstance(ttm_cached, dict)
+        or not isinstance(ttm_cached.get("income_anchor"), dict)
+        or "diluted_shares" in ttm_cached["income_anchor"]
+    )
     if (
         isinstance(cached, dict)
         and cached.get("income_statement")
         and "ttm_financials" in cached
+        and ttm_has_schema
     ):
         logger.info(
             "Using cached financial statements for %s (%s)",
