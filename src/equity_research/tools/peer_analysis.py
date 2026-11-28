@@ -25,7 +25,7 @@ def _safe_float(value: Any) -> Optional[float]:
         return None
     try:
         result = float(value)
-        if result != result:  # NaN
+        if result != result or result in (float("inf"), float("-inf")):
             return None
         return result
     except (TypeError, ValueError):
@@ -46,7 +46,9 @@ def fetch_relative_valuation_metrics(ticker: str) -> Dict[str, Any]:
     """
     clean = ticker.strip().upper()
     cached = cache_get("peer_metrics", clean, TTL_PEERS)
-    if isinstance(cached, dict) and cached.get("ticker") == clean:
+    if isinstance(cached, dict) and cached.get("ticker") == clean and any(
+        cached.get(k) is not None for k in ("market_cap", "ev_to_ebitda", "forward_pe", "operating_margin_pct")
+    ):
         logger.info("Using cached relative valuation metrics for %s", clean)
         return cached
 
@@ -67,7 +69,8 @@ def fetch_relative_valuation_metrics(ticker: str) -> Dict[str, Any]:
         "revenue_growth_yoy_pct": _pct_from_fraction(info.get("revenueGrowth")),
     }
     logger.info("Metrics resolved for %s: %s", clean, {k: metrics[k] for k in METRIC_KEYS})
-    cache_set("peer_metrics", clean, metrics)
+    if info:
+        cache_set("peer_metrics", clean, metrics)
     return metrics
 
 
@@ -75,7 +78,9 @@ def fetch_peer_metadata(ticker: str) -> Dict[str, Any]:
     """Lightweight company metadata for aggregator pre-fetch."""
     clean = ticker.strip().upper()
     cached = cache_get("peer_metadata", clean, TTL_PEERS)
-    if isinstance(cached, dict) and cached.get("ticker") == clean:
+    if isinstance(cached, dict) and cached.get("ticker") == clean and (
+        cached.get("sector") or cached.get("market_cap") or cached.get("quote_type")
+    ):
         return cached
     info = yf.Ticker(clean).info or {}
     metadata = {
@@ -83,12 +88,13 @@ def fetch_peer_metadata(ticker: str) -> Dict[str, Any]:
         "company_name": info.get("longName") or info.get("shortName"),
         "sector": info.get("sector"),
         "industry": info.get("industry"),
-        "market_cap": info.get("marketCap"),
+        "market_cap": _safe_float(info.get("marketCap")),
         "country": info.get("country"),
         "website": info.get("website"),
         "quote_type": info.get("quoteType"),
     }
-    cache_set("peer_metadata", clean, metadata)
+    if info:
+        cache_set("peer_metadata", clean, metadata)
     return metadata
 
 

@@ -22,6 +22,8 @@ def _close_map(history: Any) -> Dict[str, float]:
     closes: Dict[str, float] = {}
     try:
         series = history["Close"]
+        if hasattr(series, "columns") and len(series.columns) >= 1:
+            series = series.iloc[:, 0]
     except Exception:
         return {}
     for timestamp, value in series.items():
@@ -29,7 +31,7 @@ def _close_map(history: Any) -> Dict[str, float]:
             numeric = float(value)
         except (TypeError, ValueError):
             continue
-        if numeric != numeric or numeric <= 0:
+        if numeric != numeric or numeric in (float("inf"), float("-inf")) or numeric <= 0:
             continue
         if hasattr(timestamp, "date"):
             date_key = timestamp.date().isoformat()

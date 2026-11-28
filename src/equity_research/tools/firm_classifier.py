@@ -58,9 +58,26 @@ def _normalize(value: Any) -> str:
     return str(value).strip().lower()
 
 
+def _to_date(value: Any) -> Optional[date]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if len(text) >= 10:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return None
+
+
 def _period_sort_key(value: Any) -> Tuple[int, str]:
-    if isinstance(value, (date, datetime)):
-        return (1, value.isoformat())
+    parsed = _to_date(value)
+    if parsed is not None:
+        return (1, parsed.isoformat())
     return (0, str(value))
 
 
@@ -104,7 +121,7 @@ def _value_for_labels(
             numeric = float(value)
         except (TypeError, ValueError):
             continue
-        if numeric == numeric:
+        if numeric == numeric and numeric not in (float("inf"), float("-inf")):
             return numeric
     return None
 
@@ -151,23 +168,21 @@ def extract_operating_pnl_anchor(
         if isinstance(ttm_financials, dict)
         else None
     )
-    if (
-        isinstance(ttm_anchor, dict)
-        and ttm_anchor.get("revenue") is not None
-        and float(ttm_anchor["revenue"]) > 0
-        and ttm_anchor.get("ebit") is not None
-    ):
-        return {
-            "period": ttm_anchor.get("period"),
-            "period_label": ttm_anchor.get("period_label") or "TTM",
-            "basis": "ttm",
-            "quarters_used": ttm_anchor.get("quarters_used"),
-            "revenue": float(ttm_anchor["revenue"]),
-            "ebit": float(ttm_anchor["ebit"]),
-            "net_income": ttm_anchor.get("net_income"),
-            "interest_expense": ttm_anchor.get("interest_expense"),
-            "reported_eps": ttm_anchor.get("reported_eps"),
-        }
+    if isinstance(ttm_anchor, dict):
+        ttm_rev = _value_for_labels({"r": ttm_anchor.get("revenue")}, ("r",))
+        ttm_ebit = _value_for_labels({"e": ttm_anchor.get("ebit")}, ("e",))
+        if ttm_rev is not None and ttm_rev > 0 and ttm_ebit is not None:
+            return {
+                "period": ttm_anchor.get("period"),
+                "period_label": ttm_anchor.get("period_label") or "TTM",
+                "basis": "ttm",
+                "quarters_used": ttm_anchor.get("quarters_used"),
+                "revenue": ttm_rev,
+                "ebit": ttm_ebit,
+                "net_income": _value_for_labels({"ni": ttm_anchor.get("net_income")}, ("ni",)),
+                "interest_expense": _value_for_labels({"ie": ttm_anchor.get("interest_expense")}, ("ie",)),
+                "reported_eps": _value_for_labels({"eps": ttm_anchor.get("reported_eps")}, ("eps",)),
+            }
 
     rows = _period_major_rows(income_statement)
     for period in sorted(rows, key=_period_sort_key, reverse=True):
@@ -202,10 +217,16 @@ def extract_operating_baseline(
     return float(anchor["revenue"]), float(anchor["ebit"])
 
 
-def extract_latest_net_income(income_statement: Dict[Any, Any]) -> Optional[float]:
+def extract_latest_net_income(
+    income_statement: Dict[Any, Any],
+    *,
+    ttm_financials: Optional[Dict[str, Any]] = None,
+) -> Optional[float]:
     """Net income from the same period as the DCF revenue/EBIT baseline."""
     try:
-        return extract_operating_pnl_anchor(income_statement).get("net_income")
+        return extract_operating_pnl_anchor(
+            income_statement, ttm_financials=ttm_financials
+        ).get("net_income")
     except ValueError:
         return None
 
@@ -219,10 +240,10 @@ def calculate_revenue_cagr(income_statement: Dict[Any, Any]) -> Optional[float]:
     start_period, start_revenue = sample[0]
     end_period, end_revenue = sample[-1]
 
-    if isinstance(start_period, (date, datetime)) and isinstance(
-        end_period, (date, datetime)
-    ):
-        years = max((end_period - start_period).days / 365.25, 1.0)
+    start_dt = _to_date(start_period)
+    end_dt = _to_date(end_period)
+    if start_dt is not None and end_dt is not None:
+        years = max((end_dt - start_dt).days / 365.25, 1.0)
     else:
         years = float(len(sample) - 1)
     if start_revenue <= 0 or end_revenue <= 0:
@@ -245,8 +266,8 @@ def classify_firm_and_adjust_assumptions(
     and price-to-sales use TTM when four newer quarters are available.
     """
     cap = float(market_cap)
-    if cap <= 0:
-        raise ValueError("Market capitalization must be positive.")
+    if cap != cap or cap in (float("inf"), float("-inf")) or cap <= 0:
+        raise ValueError("Market capitalization must be positive and finite.")
 
     base_revenue, base_ebit = extract_operating_baseline(
         income_statement, ttm_financials=ttm_financials
@@ -312,7 +333,7 @@ def classify_firm_and_adjust_assumptions(
         high_growth_rate = min(max(revenue_cagr, growth_low), growth_high)
         sales_to_capital = 1.3
         high_growth_years, transition_years = 5, 5
-        terminal_margin = 0.12 if current_margin <= 0 else min(current_margin, 0.18)
+        terminal_margin = max(0.12, min(current_margin, 0.18))
         stable_sales_to_capital = 1.8
     elif is_small:
         firm_type = "Mature/Low-Growth Small-Cap"

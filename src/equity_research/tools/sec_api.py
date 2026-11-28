@@ -41,6 +41,27 @@ ISSUER_ALIASES = {
     "NETFLIX": "NFLX",
     "COSTCO": "COST",
     "COSTCOWHOLESALE": "COST",
+    "INTEL": "INTC",
+    "INTELCORP": "INTC",
+    "ADOBE": "ADBE",
+    "ADOBEINC": "ADBE",
+    "CISCO": "CSCO",
+    "ORACLE": "ORCL",
+    "MERCK": "MRK",
+    "PFIZER": "PFE",
+    "EXXON": "XOM",
+    "EXXONMOBIL": "XOM",
+    "FEDEX": "FDX",
+    "PEPSI": "PEP",
+    "PEPSICO": "PEP",
+    "AMGEN": "AMGN",
+    "DEERE": "DE",
+    "WALMART": "WMT",
+    "DISNEY": "DIS",
+    "BOEING": "BA",
+    "CHEVRON": "CVX",
+    "BROADCOM": "AVGO",
+    "QUALCOMM": "QCOM",
 }
 
 SECTION_BOUNDARIES = {
@@ -118,14 +139,24 @@ def resolve_listed_symbol(
     if alias:
         logger.info("Resolved issuer %r to listed ticker %s via alias", raw, alias)
         return alias
-    if re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", symbol):
-        return symbol
 
-    try:
-        listing = ticker_data if isinstance(ticker_data, dict) else _company_ticker_map()
-    except Exception:
-        logger.exception("SEC ticker map unavailable while resolving %s", raw)
-        listing = {}
+    looks_like_ticker = (
+        " " not in raw
+        and raw == raw.upper()
+        and bool(re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", symbol))
+    )
+    if looks_like_ticker and ticker_data is None:
+        cached_map = cache_get("sec_tickers", "all", TTL_TICKER_MAP)
+        if not isinstance(cached_map, dict) or not cached_map:
+            return symbol
+        listing = cached_map
+    else:
+        try:
+            listing = ticker_data if isinstance(ticker_data, dict) else _company_ticker_map()
+        except Exception:
+            logger.exception("SEC ticker map unavailable while resolving %s", raw)
+            listing = {}
+
     entries = [
         row
         for row in (listing or {}).values()
@@ -134,10 +165,12 @@ def resolve_listed_symbol(
     by_ticker = {str(row["ticker"]).strip().upper(): row for row in entries}
     if symbol in by_ticker:
         return symbol
+    if not entries and " " not in raw and re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", symbol):
+        return symbol
 
     needle = _name_key(raw)
     if len(needle.replace(" ", "")) < 4:
-        return None
+        return symbol if looks_like_ticker else None
 
     ranked: List[Tuple[int, int, str]] = []
     for row in entries:
@@ -166,6 +199,8 @@ def resolve_listed_symbol(
         resolved = ranked[0][2]
         logger.info("Resolved issuer %r to listed ticker %s", raw, resolved)
         return resolved
+    if looks_like_ticker and ticker_data is None:
+        return symbol
     return None
 
 
@@ -193,10 +228,27 @@ def _clean_html(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for element in soup(["script", "style"]):
         element.decompose()
-    text = soup.get_text(separator="\n")
+    text = soup.get_text(separator="\n").replace("\xa0", " ")
     lines = (line.strip() for line in text.splitlines())
-    chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
-    return "\n".join(chunk for chunk in chunks if chunk)
+    chunks = [phrase.strip() for line in lines for phrase in line.split("  ") if phrase.strip()]
+    merged = "\n".join(chunks)
+    # Rejoin split iXBRL headings like "ITEM\n1A." or "ITEM\n7."
+    merged = re.sub(r"(?im)^(PART\s+[IVX]+\s*[\.\-—:]?\s*)?ITEM\s*\n+\s*(\d+[A-Z]?)\b", r"\1ITEM \2", merged)
+    return merged
+
+
+def _heading_positions(upper: str, keywords: Tuple[str, ...]) -> List[int]:
+    positions: List[int] = []
+    for keyword in keywords:
+        # Match headings near start of a line (optionally preceded by PART I/II/III/IV),
+        # avoiding mid-sentence cross-references such as "See Item 7".
+        escaped = re.escape(keyword.rstrip("."))
+        pattern = re.compile(
+            rf"(?:^|\n)\s*(?:PART\s+[IVX]+\s*[\.\-—:]?\s*)?({escaped})(?:\b|[\.\s\-—:])"
+        )
+        for match in pattern.finditer(upper):
+            positions.append(match.start(1))
+    return sorted(set(positions))
 
 
 def _find_real_section(
@@ -207,21 +259,11 @@ def _find_real_section(
 ) -> Optional[str]:
     """Find a substantive section while skipping short table-of-contents entries."""
     upper = clean_text.upper()
-    candidates = []
-    for keyword in start_keywords:
-        offset = 0
-        while True:
-            index = upper.find(keyword, offset)
-            if index == -1:
-                break
-            candidates.append(index)
-            offset = index + len(keyword)
+    candidates = _heading_positions(upper, start_keywords)
+    end_positions = _heading_positions(upper, end_keywords)
 
-    for start in sorted(set(candidates)):
-        end_candidates = [
-            upper.find(keyword, start + 10) for keyword in end_keywords
-        ]
-        valid_ends = [end for end in end_candidates if end > start]
+    for start in candidates:
+        valid_ends = [end for end in end_positions if end > start + 10]
         end = min(valid_ends) if valid_ends else len(clean_text)
         # TOC entries are short; substantive SEC sections are generally much longer.
         if end - start >= 2_000:

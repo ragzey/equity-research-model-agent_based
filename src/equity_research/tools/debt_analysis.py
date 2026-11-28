@@ -97,7 +97,7 @@ def refresh_damodaran_spreads() -> Optional[Dict[str, Any]]:
         text = re.sub(r"<[^>]+>", " ", response.text)
         text = re.sub(r"\s+", " ", text)
         matches = re.findall(
-            r"(AAA|AA|A\+|A-|A|BBB|BB\+|BB|B\+|B-|B|CCC|CC|D)"
+            r"(?<![A-Za-z])(AAA|AA|A\+|A-|A|BBB|BB\+|BB|B\+|B-|B|CCC|CC|D)(?![A-Za-z])"
             r"[^0-9%]{0,40}"
             r"([0-9]+\.[0-9]+)\s*%",
             text,
@@ -182,24 +182,31 @@ def _normalize_key(key: Any) -> str:
     return str(key).strip().lower()
 
 
-def _latest_numeric(dates: Dict[Any, Any]) -> Optional[float]:
-    if not dates:
-        return None
-    try:
-        latest = max(dates.keys())
-    except TypeError:
-        latest = sorted((str(k) for k in dates.keys()), reverse=True)[0]
-        for key in dates:
-            if str(key) == latest:
-                latest = key
-                break
-    value = dates.get(latest)
+def _finite_float(value: Any) -> Optional[float]:
     if value is None:
         return None
     try:
-        return float(value)
+        numeric = float(value)
     except (TypeError, ValueError):
         return None
+    if numeric != numeric or numeric in (float("inf"), float("-inf")):
+        return None
+    return numeric
+
+
+def _latest_numeric(dates: Dict[Any, Any]) -> Optional[float]:
+    if not dates:
+        return None
+    ordered = sorted(dates.keys(), key=lambda k: str(k), reverse=True)
+    try:
+        ordered = sorted(dates.keys(), reverse=True)
+    except TypeError:
+        pass
+    for period in ordered:
+        val = _finite_float(dates.get(period))
+        if val is not None:
+            return val
+    return None
 
 
 def _is_period_major(income_statement: Dict[str, Any]) -> bool:
@@ -230,23 +237,28 @@ def extract_ebit_and_interest(
 
     if _is_period_major(income_statement):
         try:
-            latest_period = max(income_statement.keys())
+            ordered_periods = sorted(income_statement.keys(), reverse=True)
         except TypeError:
-            latest_period = next(iter(income_statement))
-        items = income_statement.get(latest_period) or {}
-        if isinstance(items, dict):
-            for key, value in items.items():
-                nk = _normalize_key(key)
-                if ebit is None and nk in EBIT_LABELS:
-                    try:
-                        ebit = float(value)
-                    except (TypeError, ValueError):
-                        pass
-                if interest_expense is None and nk in INTEREST_LABELS:
-                    try:
-                        interest_expense = abs(float(value))
-                    except (TypeError, ValueError):
-                        pass
+            ordered_periods = sorted(income_statement.keys(), key=lambda k: str(k), reverse=True)
+        for period in ordered_periods:
+            items = income_statement.get(period) or {}
+            if not isinstance(items, dict):
+                continue
+            norm = {_normalize_key(k): v for k, v in items.items()}
+            row_ebit = next(
+                (v for lbl in EBIT_LABELS if (v := _finite_float(norm.get(lbl))) is not None),
+                None,
+            )
+            if row_ebit is None:
+                continue
+            ebit = row_ebit
+            row_int = next(
+                (v for lbl in INTEREST_LABELS if (v := _finite_float(norm.get(lbl))) is not None),
+                None,
+            )
+            if row_int is not None:
+                interest_expense = abs(row_int)
+            break
     else:
         for key, dates in income_statement.items():
             nk = _normalize_key(key)
@@ -289,7 +301,12 @@ def interpolate_bond_yields(
     normalized: List[Tuple[float, float]] = []
     for bond in outstanding_bonds:
         try:
-            normalized.append((_bond_maturity(bond), _bond_ytm(bond)))
+            mat = _finite_float(_bond_maturity(bond))
+            ytm = _finite_float(_bond_ytm(bond))
+            if mat is None or ytm is None or mat <= 0 or ytm <= 0:
+                logger.warning("Skipping non-positive or non-finite bond quote: %s", bond)
+                continue
+            normalized.append((mat, ytm))
         except (KeyError, TypeError, ValueError):
             logger.warning("Skipping malformed bond quote: %s", bond)
 
@@ -381,18 +398,20 @@ def calculate_cost_of_debt(
             logger.info("Successfully calculated Cost of Debt using market-implied bond interpolation.")
 
     if pre_tax_cost is None:
-        if ebit is None or interest_expense is None:
+        ebit_val = _finite_float(ebit)
+        int_val = _finite_float(interest_expense)
+        if ebit_val is None or int_val is None:
             raise ValueError(
                 "Insufficient financial inputs. Provide structured outstanding bond YTMs "
                 "or both EBIT and Interest Expense for the synthetic rating fallback."
             )
 
-        abs_interest = abs(interest_expense)
+        abs_interest = abs(int_val)
         if abs_interest <= 0:
             logger.info("Interest expense is zero. Firm has a near-zero cash interest burden.")
             coverage_ratio = 999.0
         else:
-            coverage_ratio = ebit / abs_interest
+            coverage_ratio = ebit_val / abs_interest
 
         rating, default_spread = get_synthetic_spread(coverage_ratio)
         pre_tax_cost = risk_free_rate + default_spread

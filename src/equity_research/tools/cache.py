@@ -7,26 +7,41 @@ import logging
 import os
 import re
 import sqlite3
+import threading
+from contextlib import closing
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Set
 
 logger = logging.getLogger("LocalCache")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache"
 ISO_KEY = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: Set[str] = set()
 
-TTL_STATEMENTS = int(os.getenv("CACHE_TTL_STATEMENTS", str(12 * 3600)))
-TTL_SEC = int(os.getenv("CACHE_TTL_SEC", str(7 * 24 * 3600)))
-TTL_TICKER_MAP = int(os.getenv("CACHE_TTL_TICKER_MAP", str(24 * 3600)))
-TTL_PEERS = int(os.getenv("CACHE_TTL_PEERS", str(12 * 3600)))
-TTL_BONDS = int(os.getenv("CACHE_TTL_BONDS", str(12 * 3600)))
-TTL_CONSENSUS = int(os.getenv("CACHE_TTL_CONSENSUS", str(12 * 3600)))
-TTL_TREASURY = int(os.getenv("CACHE_TTL_TREASURY", str(6 * 3600)))
-TTL_DAMODARAN = int(os.getenv("CACHE_TTL_DAMODARAN", str(30 * 24 * 3600)))
-TTL_PRICE_HISTORY = int(os.getenv("CACHE_TTL_PRICE_HISTORY", str(12 * 3600)))
-TTL_WEB = int(os.getenv("CACHE_TTL_WEB", str(6 * 3600)))
+
+def _env_ttl(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+TTL_STATEMENTS = _env_ttl("CACHE_TTL_STATEMENTS", 12 * 3600)
+TTL_SEC = _env_ttl("CACHE_TTL_SEC", 7 * 24 * 3600)
+TTL_TICKER_MAP = _env_ttl("CACHE_TTL_TICKER_MAP", 24 * 3600)
+TTL_PEERS = _env_ttl("CACHE_TTL_PEERS", 12 * 3600)
+TTL_BONDS = _env_ttl("CACHE_TTL_BONDS", 12 * 3600)
+TTL_CONSENSUS = _env_ttl("CACHE_TTL_CONSENSUS", 12 * 3600)
+TTL_TREASURY = _env_ttl("CACHE_TTL_TREASURY", 6 * 3600)
+TTL_DAMODARAN = _env_ttl("CACHE_TTL_DAMODARAN", 30 * 24 * 3600)
+TTL_PRICE_HISTORY = _env_ttl("CACHE_TTL_PRICE_HISTORY", 12 * 3600)
+TTL_WEB = _env_ttl("CACHE_TTL_WEB", 6 * 3600)
 
 
 def _utc_now() -> datetime:
@@ -43,27 +58,38 @@ def cache_db_path() -> Path:
 def _connect() -> sqlite3.Connection:
     path = cache_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS cache (
-            cache_key TEXT PRIMARY KEY,
-            payload TEXT NOT NULL,
-            stored_at TEXT NOT NULL
-        )
-        """
-    )
+    db_key = str(path.resolve())
+    existed = path.is_file() and path.stat().st_size > 0
+    connection = sqlite3.connect(path, timeout=15.0)
+    if db_key not in _INITIALIZED_DBS or not existed:
+        with _INIT_LOCK:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    stored_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.commit()
+            _INITIALIZED_DBS.add(db_key)
     return connection
 
 
 def to_jsonable(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, bool)):
         return value
+    if value != value:
+        return None
     if isinstance(value, float):
-        if value != value or value in {float("inf"), float("-inf")}:
+        if value in {float("inf"), float("-inf")}:
             return None
         return value
     if isinstance(value, (datetime, date)):
+        text = str(value)
+        if text in {"NaT", "<NA>"}:
+            return None
         return value.isoformat()
     if type(value).__module__ == "numpy":
         try:
@@ -74,13 +100,17 @@ def to_jsonable(value: Any) -> Any:
         return {str(key): to_jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [to_jsonable(item) for item in value]
-    return str(value)
+    text = str(value)
+    if text in {"NaT", "<NA>"}:
+        return None
+    return text
 
 
 def _parse_iso_key(key: str) -> Any:
     normalized = key.replace("Z", "").replace(" ", "T", 1)
     try:
-        return datetime.fromisoformat(normalized)
+        parsed = datetime.fromisoformat(normalized)
+        return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
     except ValueError:
         try:
             return datetime.strptime(key[:19], "%Y-%m-%d %H:%M:%S")
@@ -105,11 +135,15 @@ def _revive(value: Any) -> Any:
 def cache_get(namespace: str, key: str, ttl_seconds: int) -> Optional[Any]:
     cache_key = f"{namespace}:{key}"
     try:
-        with _connect() as connection:
-            row = connection.execute(
-                "SELECT payload, stored_at FROM cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
+        with closing(_connect()) as connection:
+            try:
+                row = connection.execute(
+                    "SELECT payload, stored_at FROM cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                _INITIALIZED_DBS.discard(str(cache_db_path().resolve()))
+                return None
     except sqlite3.Error:
         logger.exception("Cache read failed for %s", cache_key)
         return None
@@ -132,18 +166,23 @@ def cache_get(namespace: str, key: str, ttl_seconds: int) -> Optional[Any]:
 def cache_set(namespace: str, key: str, value: Any) -> None:
     cache_key = f"{namespace}:{key}"
     payload = json.dumps(to_jsonable(value), ensure_ascii=False)
+    stmt = """
+        INSERT INTO cache (cache_key, payload, stored_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET
+            payload = excluded.payload,
+            stored_at = excluded.stored_at
+    """
+    params = (cache_key, payload, _utc_now().isoformat(timespec="seconds"))
     try:
-        with _connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO cache (cache_key, payload, stored_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    payload = excluded.payload,
-                    stored_at = excluded.stored_at
-                """,
-                (cache_key, payload, _utc_now().isoformat(timespec="seconds")),
-            )
-            connection.commit()
+        try:
+            with closing(_connect()) as connection:
+                connection.execute(stmt, params)
+                connection.commit()
+        except sqlite3.OperationalError:
+            _INITIALIZED_DBS.discard(str(cache_db_path().resolve()))
+            with closing(_connect()) as connection:
+                connection.execute(stmt, params)
+                connection.commit()
     except sqlite3.Error:
         logger.exception("Cache write failed for %s", cache_key)

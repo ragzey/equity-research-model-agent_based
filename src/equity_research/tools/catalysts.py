@@ -83,9 +83,12 @@ def _parse_unix(value: Any) -> Optional[date]:
         ts = float(value)
     except (TypeError, ValueError):
         return None
+    if ts != ts or ts in (float("inf"), float("-inf")):
+        return None
     if ts > 1e12:
         ts /= 1000.0
-    if ts <= 0:
+    # Require valid post-2000 Unix epoch seconds so plain years/YYYYMMDD integers are ignored.
+    if ts < 946_684_800 or ts > 4_102_444_800:
         return None
     try:
         return datetime.fromtimestamp(ts, tz=timezone.utc).date()
@@ -100,10 +103,15 @@ def _parse_date_value(value: Any) -> Optional[date]:
         return value.date()
     if isinstance(value, date):
         return value
+    text = str(value).strip()[:32]
+    if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            pass
     parsed = _parse_unix(value)
     if parsed:
         return parsed
-    text = str(value).strip()[:32]
     try:
         return date.fromisoformat(text[:10])
     except ValueError:
@@ -131,11 +139,12 @@ def _date_spans(text: str) -> List[Tuple[int, date, str, str]]:
         except ValueError:
             continue
         spans.append((match.start(), parsed, match.group(0), "us"))
+    _q_end = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
     for match in _QTR_RE.finditer(blob):
         quarter = int(match.group(1)[1])
         year = int(match.group(2))
-        month = min(12, quarter * 3)
-        spans.append((match.start(), date(year, month, 1), match.group(0), "quarter"))
+        month, day = _q_end.get(quarter, (12, 31))
+        spans.append((match.start(), date(year, month, day), match.group(0), "quarter"))
     spans.sort(key=lambda item: item[0])
     return spans
 

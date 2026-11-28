@@ -34,9 +34,9 @@ def _as_margin(value: Any) -> Optional[float]:
         margin = float(value)
     except (TypeError, ValueError):
         return None
-    if margin != margin:
+    if margin != margin or margin in (float("inf"), float("-inf")):
         return None
-    return margin / 100.0 if abs(margin) > 1 else margin
+    return margin / 100.0
 
 
 def _competitive_handoffs(
@@ -148,6 +148,21 @@ def _llm_peer_picks(
     ) or {}
     selected = apply_named_picks(candidates, payload.get("selected") or [])
     if not selected:
+        if payload and not (ranked.get("selected") or []):
+            rationale_empty = str(
+                payload.get("rationale")
+                or ranked.get("rationale")
+                or "No valid operating peers remained after filtering passive vehicles and non-comparables."
+            ).strip()
+            if contains_web_link(rationale_empty):
+                rationale_empty = "No valid operating peers remained after filtering."
+            return {
+                "selected": [],
+                "rejected": clip_rejected_picks(candidates, payload.get("rejected"))
+                or (ranked.get("rejected") or []),
+                "rationale": rationale_empty,
+                "mode": "llm",
+            }
         raise LLMCallError(
             "Competitive analyst did not keep any tickers from the harvested candidate list."
         )

@@ -98,6 +98,12 @@ function inferredProvider(key, selected) {
   return "openai";
 }
 
+function safeHttpUrl(raw) {
+  const href = String(raw || "").trim();
+  if (/^https?:\/\//i.test(href)) return href;
+  return "";
+}
+
 function syncModelPlaceholder() {
   const provider = inferredProvider(
     $("#openai-key").value.trim(),
@@ -105,14 +111,15 @@ function syncModelPlaceholder() {
   );
   const modelEl = $("#openai-model");
   if (!modelEl) return;
+  const current = (modelEl.value || "").trim().toLowerCase();
   if (provider === "gemini") {
     modelEl.placeholder = GEMINI_DEFAULT;
-    if (!modelEl.value || modelEl.value === OPENAI_DEFAULT) {
+    if (!current || !current.startsWith("gemini")) {
       modelEl.value = GEMINI_DEFAULT;
     }
   } else {
     modelEl.placeholder = OPENAI_DEFAULT;
-    if (!modelEl.value || modelEl.value === GEMINI_DEFAULT) {
+    if (!current || current.startsWith("gemini")) {
       modelEl.value = OPENAI_DEFAULT;
     }
   }
@@ -212,7 +219,7 @@ function renderSources(pack) {
   }
   const body = rows
     .map((row) => {
-      const url = String(row.url || "").trim();
+      const url = safeHttpUrl(row.url);
       const source = url
         ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.source || url)}</a>`
         : escapeHtml(row.source || "");
@@ -563,7 +570,7 @@ function renderSummary(summary) {
     .join("");
   const packet = summary.industry_macro_packet || {};
   const sourceAnchor = (url) => {
-    const href = String(url || "").trim();
+    const href = safeHttpUrl(url);
     if (!href) return "";
     return ` <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">source</a>`;
   };
@@ -765,32 +772,42 @@ async function openReport(name) {
 
 async function pollJob(jobId) {
   let seen = 0;
-  while (true) {
-    const response = await fetch(`/api/jobs/${jobId}`);
-    const job = await response.json();
-    const logs = job.logs || [];
-    if (logs.length > seen) {
-      logEl.textContent = logs.join("\n");
-      logEl.scrollTop = logEl.scrollHeight;
-      seen = logs.length;
+  try {
+    while (true) {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (!response.ok) {
+        throw new Error(`Status check failed (HTTP ${response.status}).`);
+      }
+      const job = await response.json();
+      const logs = job.logs || [];
+      const total = typeof job.log_total === "number" ? job.log_total : logs.length;
+      if (total > seen) {
+        logEl.textContent = logs.join("\n");
+        logEl.scrollTop = logEl.scrollHeight;
+        seen = total;
+      }
+      if (job.status === "done") {
+        renderSummary(job.summary);
+        switchTab("memo");
+        setState("Done");
+        runBtn.disabled = false;
+        await loadMeta();
+        return;
+      }
+      if (job.status === "error") {
+        showError(job.error || "Run failed.");
+        switchTab("log");
+        setState("Failed");
+        runBtn.disabled = false;
+        return;
+      }
+      setState(job.status === "queued" ? "Queued" : "Running");
+      await new Promise((resolve) => setTimeout(resolve, 400));
     }
-    if (job.status === "done") {
-      renderSummary(job.summary);
-      switchTab("memo");
-      setState("Done");
-      runBtn.disabled = false;
-      await loadMeta();
-      return;
-    }
-    if (job.status === "error") {
-      showError(job.error || "Run failed.");
-      switchTab("log");
-      setState("Failed");
-      runBtn.disabled = false;
-      return;
-    }
-    setState(job.status === "queued" ? "Queued" : "Running");
-    await new Promise((resolve) => setTimeout(resolve, 400));
+  } catch (err) {
+    showError(err && err.message ? err.message : "Lost connection to local server.");
+    setState("Failed");
+    runBtn.disabled = false;
   }
 }
 

@@ -15,8 +15,6 @@ _INCOME_ATTRS = (
     "incomestmt",
     "income_stmt",
     "yearly_income_stmt",
-    "quarterly_financials",
-    "quarterly_income_stmt",
 )
 _QUARTERLY_INCOME_ATTRS = (
     "quarterly_financials",
@@ -26,7 +24,6 @@ _BALANCE_ATTRS = (
     "balance_sheet",
     "balancesheet",
     "yearly_balance_sheet",
-    "quarterly_balance_sheet",
 )
 _QUARTERLY_BALANCE_ATTRS = (
     "quarterly_balance_sheet",
@@ -36,8 +33,6 @@ _CASH_ATTRS = (
     "cash_flow",
     "cashflow",
     "yearly_cashflow",
-    "quarterly_cashflow",
-    "quarterly_cash_flow",
 )
 
 
@@ -51,14 +46,35 @@ def _is_empty_statement(statement: Any) -> bool:
     return bool(empty)
 
 
+def _has_finite_value(payload: Dict[str, Any]) -> bool:
+    for outer in payload.values():
+        if isinstance(outer, dict):
+            for val in outer.values():
+                try:
+                    num = float(val)
+                    if num == num and num not in (float("inf"), float("-inf")):
+                        return True
+                except (TypeError, ValueError):
+                    continue
+    return False
+
+
 def _frame_to_dict(frame: Any) -> Optional[Dict[str, Any]]:
     if _is_empty_statement(frame):
         return None
     converter = getattr(frame, "to_dict", None)
     if callable(converter):
         payload = converter()
-        return payload if isinstance(payload, dict) and payload else None
-    return frame if isinstance(frame, dict) and frame else None
+        return (
+            payload
+            if isinstance(payload, dict) and payload and _has_finite_value(payload)
+            else None
+        )
+    return (
+        frame
+        if isinstance(frame, dict) and frame and _has_finite_value(frame)
+        else None
+    )
 
 
 def _first_frame(company: Any, names: Tuple[str, ...]) -> Any:
@@ -130,7 +146,11 @@ def _fast_info_map(company: Any) -> Dict[str, Any]:
         try:
             if dest in {"currentPrice", "regularMarketPrice", "marketCap", "sharesOutstanding"}:
                 number = float(value)
-                if number == number:
+                if (
+                    number == number
+                    and number not in (float("inf"), float("-inf"))
+                    and number > 0
+                ):
                     info[dest] = number
             else:
                 info[dest] = value
@@ -147,7 +167,12 @@ def _yahoo_quote_info(company: Any) -> Dict[str, Any]:
             info.update(raw)
     except Exception:
         logger.exception("Yahoo .info unavailable")
-    info.update({key: value for key, value in _fast_info_map(company).items() if value is not None})
+    for key, value in _fast_info_map(company).items():
+        if value is None:
+            continue
+        existing = info.get(key)
+        if existing is None or (isinstance(existing, (int, float)) and existing <= 0):
+            info[key] = value
     if not info.get("currentPrice") and info.get("regularMarketPrice"):
         info["currentPrice"] = info["regularMarketPrice"]
     return info

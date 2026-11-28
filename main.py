@@ -26,9 +26,10 @@ logger = logging.getLogger("ResearchPipelineCLI")
 def _normalize_symbols(values: Optional[List[str]]) -> List[str]:
     symbols: List[str] = []
     for value in values or []:
-        clean = value.strip().upper()
-        if clean and clean not in symbols:
-            symbols.append(clean)
+        for part in str(value).replace(",", " ").split():
+            clean = part.strip().upper()
+            if clean and clean not in symbols:
+                symbols.append(clean)
     return symbols
 
 
@@ -227,7 +228,7 @@ def main() -> int:
             openai_model=args.openai_model,
             llm_provider=None if args.llm_provider == "auto" else args.llm_provider,
         )
-        print_summary(args.ticker, result)
+        print_summary(str(result.get("ticker") or args.ticker), result)
         return 0
     except Exception:
         logger.exception("Pipeline failed.")

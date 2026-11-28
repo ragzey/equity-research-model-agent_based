@@ -179,7 +179,11 @@ def assumption_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         menus=ledger["menus"],
     )
     llm_decisions = _llm_decisions(state, ledger)
-    decisions = merge_audit_decisions(python_reverts, llm_decisions)
+    decisions = merge_audit_decisions(
+        python_reverts,
+        llm_decisions,
+        prior_decisions=overrides.get("decisions"),
+    )
     audited = apply_override_decisions(
         overrides,
         ledger["revert"],
@@ -210,14 +214,20 @@ def assumption_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         if overrides.get(carry) is not None:
             audited[carry] = overrides[carry]
     choices = dict(audited.get("architect_choices") or {})
+    prior_reject_keys = {
+        str(row.get("key") or "")
+        for row in (overrides.get("decisions") or [])
+        if isinstance(row, dict) and str(row.get("action") or "").lower() == "reject"
+    }
     reverted_keys: List[str] = []
     for row in audited.get("decisions") or []:
         if row.get("action") != "reject":
             continue
         key = str(row.get("key") or "")
-        reverted_keys.append(key)
-        if key in BASE_LABEL:
-            choices[key] = BASE_LABEL[key]
+        if key not in prior_reject_keys:
+            reverted_keys.append(key)
+            if key in BASE_LABEL:
+                choices[key] = BASE_LABEL[key]
     audited["architect_choices"] = choices
     if not reverted_keys:
         audited["desk_mode"] = overrides.get("desk_mode") or "audited"

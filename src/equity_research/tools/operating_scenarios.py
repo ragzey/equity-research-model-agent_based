@@ -18,14 +18,14 @@ BULL_ORDER: Dict[str, Tuple[str, ...]] = {
     "high_growth_years": ("extend", "base", "compress"),
     "terminal_growth_rate": ("high", "base", "low"),
     "terminal_margin": ("proposed", "baseline"),
-    "sales_to_capital": ("light", "base", "heavy"),
+    "sales_to_capital": ("harvest", "light", "fade", "base", "heavy"),
 }
 BEAR_ORDER: Dict[str, Tuple[str, ...]] = {
     "high_growth_rate": ("low", "base", "high"),
     "high_growth_years": ("compress", "base", "extend"),
     "terminal_growth_rate": ("low", "base", "high"),
     "terminal_margin": ("baseline", "proposed"),
-    "sales_to_capital": ("heavy", "base", "light"),
+    "sales_to_capital": ("heavy", "base", "fade", "light", "harvest"),
 }
 
 _MENU_KEYS = (
@@ -81,6 +81,17 @@ def _pick_label(
     menu: Dict[str, Any],
 ) -> Optional[str]:
     permitted = _permitted_labels(key, allowed, menu)
+    if key in ("sales_to_capital", "terminal_margin", "high_growth_rate") and len(permitted) > 1:
+        bullish = preference and preference[0] in ("high", "proposed", "harvest", "light")
+        scored = []
+        for label in permitted:
+            try:
+                scored.append((float(menu[label]), label))
+            except (KeyError, TypeError, ValueError):
+                pass
+        if len(scored) == len(permitted):
+            scored.sort(key=lambda item: item[0], reverse=bool(bullish))
+            return scored[0][1]
     for label in preference:
         if label in permitted:
             return label
@@ -153,7 +164,12 @@ def _relative_price(state: Dict[str, Any], inputs: Dict[str, Any]) -> Optional[f
     ticker = str(state.get("ticker") or "").strip().upper()
     competitors = matrix.get("competitors") or []
     medians = matrix.get("peer_medians") or {}
-    metrics = (matrix.get("metrics") or {}).get(ticker) or {}
+    target = matrix.get("target") or ticker
+    metrics = (
+        (matrix.get("metrics") or {}).get(target)
+        or (matrix.get("metrics") or {}).get(ticker)
+        or {}
+    )
     if not competitors:
         return None
     from .report_pack import implied_price_from_ev_ebitda
@@ -170,7 +186,10 @@ def _relative_price(state: Dict[str, Any], inputs: Dict[str, Any]) -> Optional[f
     if not result:
         return None
     try:
-        return float(result["implied_price"])
+        implied = float(result["implied_price"])
+        if implied != implied or implied in (float("inf"), float("-inf")):
+            return None
+        return max(implied, 0.0)
     except (TypeError, ValueError, KeyError):
         return None
 
@@ -217,11 +236,27 @@ def _case_assumptions(
         firm_type=firm_type,
         packet=packet,
     )
+    if name == "bear":
+        growth = min(growth, float(applied["high_growth_rate"]))
+        years = min(years, int(applied["high_growth_years"]))
+        margin = min(margin, float(applied["terminal_margin"]))
+        stc = min(stc, float(applied["sales_to_capital"]))
+        terminal_g = min(terminal_g, float(applied["terminal_growth_rate"]))
+    elif name == "bull":
+        growth = max(growth, float(applied["high_growth_rate"]))
+        years = max(years, int(applied["high_growth_years"]))
+        margin = max(margin, float(applied["terminal_margin"]))
+        stc = max(stc, float(applied["sales_to_capital"]))
+        terminal_g = max(terminal_g, float(applied["terminal_growth_rate"]))
     stable = stable_sales_to_capital_for_label(
         labels.get("sales_to_capital") or "base",
         stc,
         baseline_stable if baseline_stable is not None else applied.get("stable_sales_to_capital"),
     )
+    if name == "bear":
+        stable = min(stable, float(applied["stable_sales_to_capital"]))
+    elif name == "bull":
+        stable = max(stable, float(applied["stable_sales_to_capital"]))
     return {
         "name": name,
         "labels": labels,
@@ -442,6 +477,6 @@ def scenario_dcf_range(
             values.append(max(float(value), 0.0))
         except (TypeError, ValueError):
             continue
-    if not values:
+    if len(values) < 2:
         return None, None
     return min(values), max(values)

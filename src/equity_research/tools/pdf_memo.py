@@ -53,6 +53,7 @@ def _latin(text: str) -> str:
         (text or "")
         .replace("—", "-")
         .replace("–", "-")
+        .replace("−", "-")
         .replace("’", "'")
         .replace("‘", "'")
         .replace("“", '"')
@@ -60,7 +61,16 @@ def _latin(text: str) -> str:
         .replace("•", "-")
         .replace("±", "+/-")
         .replace("×", "x")
+        .replace("Δ", "Delta ")
+        .replace("→", "->")
+        .replace("←", "<-")
+        .replace("≥", ">=")
+        .replace("≤", "<=")
+        .replace("≈", "~")
+        .replace("…", "...")
+        .replace("€", "EUR ")
     )
+    cleaned = cleaned.replace("Delta  ", "Delta ")
     return cleaned.encode("latin-1", "replace").decode("latin-1")
 
 
@@ -80,7 +90,10 @@ def _money(value: Any) -> str:
     if value is None:
         return "n/a"
     try:
-        return f"${float(value):,.2f}"
+        num = float(value)
+        if num != num or num in (float("inf"), float("-inf")):
+            return "n/a"
+        return f"${num:,.2f}"
     except (TypeError, ValueError):
         return str(value)
 
@@ -89,7 +102,10 @@ def _pct(value: Any) -> str:
     if value is None:
         return "n/a"
     try:
-        return f"{float(value) * 100:.1f}%"
+        num = float(value)
+        if num != num or num in (float("inf"), float("-inf")):
+            return "n/a"
+        return f"{num * 100:.1f}%"
     except (TypeError, ValueError):
         return str(value)
 
@@ -281,7 +297,7 @@ def _render_markdown(
             pdf.set_font("Helvetica", size=10)
             index += 1
             continue
-        stripped = re.sub(r"[*_`]+", "", line)
+        stripped = re.sub(r"[*`]+", "", line)
         if stripped.lstrip().startswith("- "):
             pdf.set_x(pdf.l_margin + 3)
             _write_wrapped(pdf, stripped.lstrip(), 5)

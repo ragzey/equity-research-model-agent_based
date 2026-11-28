@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import traceback
@@ -82,11 +83,29 @@ def _env_status() -> Dict[str, bool]:
     }
 
 
+def _sanitize_html_attr(match: re.Match[str]) -> str:
+    attr, quote, raw_url = match.group(1), match.group(2), (match.group(3) or "").strip()
+    if re.match(r"(?i)^(?:https?://|#)", raw_url):
+        return match.group(0)
+    return f"{attr}={quote}#{quote}"
+
+
 def _render_memo_html(text: str) -> str:
-    return markdown(
+    # Escape raw HTML tags in scraped/filing prose before Markdown conversion while preserving <https://...> autolinks.
+    safe_md = re.sub(
+        r"<(?!(?:https?://[^>\s]+)>)(?=[A-Za-z!/\?])",
+        "&lt;",
         text or "",
+    )
+    rendered = markdown(
+        safe_md,
         extensions=["tables", "fenced_code"],
         output_format="html",
+    )
+    return re.sub(
+        r'(?i)\b(href|src)=(["\'])(.*?)\2',
+        _sanitize_html_attr,
+        rendered,
     )
 
 
@@ -231,11 +250,34 @@ class _JobLogHandler(logging.Handler):
         self.setFormatter(logging.Formatter("%(asctime)s | %(name)s | %(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name == "werkzeug":
+            return
         line = redact_secrets(self.format(record))
         with JOB_LOCK:
             job = JOBS.get(self.job_id)
             if job is not None:
                 job["logs"].append(line)
+                job["log_total"] = int(job.get("log_total") or 0) + 1
+
+
+def _report_date_from_name(name: str) -> date:
+    match = re.search(r"_(\d{4}-\d{2}-\d{2})_memo\.", name or "")
+    if match:
+        try:
+            return date.fromisoformat(match.group(1))
+        except ValueError:
+            pass
+    return date.today()
+
+
+def _safe_report_path(name: str) -> Path:
+    if not name or "/" in name or "\\" in name or ":" in name or ".." in name:
+        abort(400)
+    base = REPORTS_DIR.resolve()
+    candidate = (REPORTS_DIR / name).resolve()
+    if candidate.parent != base:
+        abort(400)
+    return candidate
 
 
 def _refresh_memo_pdf(pdf_path: Path, as_stem: Optional[str] = None) -> str:
@@ -265,7 +307,7 @@ def _refresh_memo_pdf(pdf_path: Path, as_stem: Optional[str] = None) -> str:
             "price_target": pack.get("price_target_12m") or summary.get("price_target_12m"),
             "share_price": pack.get("share_price") or summary.get("share_price"),
             "upside": pack.get("upside_to_pt") or summary.get("upside_to_pt"),
-            "valuation_date": date.today(),
+            "valuation_date": _report_date_from_name(pdf_path.name),
         }
         write_memo_pdf(markdown_text, pdf_path, identity=identity)
         return stem
@@ -325,6 +367,7 @@ def _job_public(job: Dict[str, Any]) -> Dict[str, Any]:
         "id": job["id"],
         "status": job["status"],
         "logs": job["logs"][-400:],
+        "log_total": int(job.get("log_total") or len(job["logs"])),
         "error": job.get("error"),
         "summary": job.get("summary"),
     }
@@ -386,20 +429,26 @@ def api_job(job_id: str):
 
 @app.get("/api/reports/<name>")
 def api_report(name: str):
-    if "/" in name or "\\" in name or not name.endswith("_memo.md"):
+    if not name.endswith("_memo.md"):
         abort(400)
-    path = REPORTS_DIR / name
+    path = _safe_report_path(name)
     if not path.is_file():
         abort(404)
     text = path.read_text(encoding="utf-8")
-    sidecar = REPORTS_DIR / name.replace("_memo.md", "_gui.json")
+    sidecar = path.with_name(name.replace("_memo.md", "_gui.json"))
+    pdf = path.with_name(name.replace("_memo.md", "_memo.pdf"))
     summary: Optional[Dict[str, Any]] = None
     if sidecar.is_file():
-        summary = json.loads(sidecar.read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                summary = loaded
+        except json.JSONDecodeError:
+            summary = None
+    if summary is not None:
         summary["memo_markdown"] = text
         summary["memo_html"] = _render_memo_html(text)
-        pdf = REPORTS_DIR / name.replace("_memo.md", "_memo.pdf")
-        summary["has_pdf"] = True
+        summary["has_pdf"] = pdf.is_file() or path.is_file()
         summary["pdf_name"] = pdf.name
         summary["pdf_download_name"] = summary.get("pdf_download_name") or name.split("_")[0]
         summary["memo_name"] = name
@@ -410,8 +459,8 @@ def api_report(name: str):
             "memo_markdown": text,
             "memo_html": _render_memo_html(text),
             "memo_name": name,
-            "has_pdf": True,
-            "pdf_name": name.replace("_memo.md", "_memo.pdf"),
+            "has_pdf": pdf.is_file() or path.is_file(),
+            "pdf_name": pdf.name,
             "pdf_download_name": ticker,
             "partial": True,
         }
@@ -420,18 +469,17 @@ def api_report(name: str):
 
 @app.get("/api/files/<name>")
 def api_file(name: str):
-    if "/" in name or "\\" in name:
-        abort(400)
-    path = REPORTS_DIR / name
+    path = _safe_report_path(name)
     if name.lower().endswith(".pdf"):
         markdown_path = path.with_name(name.replace("_memo.pdf", "_memo.md"))
         if not path.is_file() and not markdown_path.is_file():
             abort(404)
         stem = pdf_download_stem(request.args.get("as"), name.split("_")[0])
-        try:
-            stem = _refresh_memo_pdf(path, request.args.get("as"))
-        except Exception:
-            logger.exception("Could not restyle PDF %s; sending stored file.", name)
+        if not path.is_file() and markdown_path.is_file():
+            try:
+                stem = _refresh_memo_pdf(path, request.args.get("as"))
+            except Exception:
+                logger.exception("Could not build PDF %s.", name)
         if not path.is_file():
             abort(404)
         return send_file(path, as_attachment=True, download_name=f"{stem}.pdf")

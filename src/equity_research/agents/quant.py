@@ -65,7 +65,10 @@ def fetch_ten_year_treasury_yield() -> float:
         return float(cached)
     logger.info("Fetching live 10-year Treasury yield from %s", TREASURY_10Y_TICKER)
     treasury = yf.Ticker(TREASURY_10Y_TICKER)
-    info = treasury.info or {}
+    try:
+        info = treasury.info or {}
+    except Exception:
+        info = {}
     yield_percent = info.get("regularMarketPrice") or info.get("currentPrice")
     if yield_percent is None:
         history = treasury.history(period="5d")
@@ -83,24 +86,35 @@ def _normalize(value: Any) -> str:
     return str(value).strip().lower()
 
 
+def _max_period(keys: Any) -> Any:
+    items = list(keys)
+    try:
+        return max(items)
+    except TypeError:
+        return max(items, key=lambda k: str(k))
+
+
 def _latest_balance_row(balance_sheet: Dict[Any, Any]) -> Dict[str, Any]:
     if not balance_sheet:
         return {}
-    first_value = next(iter(balance_sheet.values()), None)
+    first_value = next(
+        (v for v in balance_sheet.values() if isinstance(v, dict) and v),
+        None,
+    )
     if not isinstance(first_value, dict):
         return {}
 
     # market_api DataFrame.to_dict(): {period: {line item: value}}
     first_keys = {_normalize(key) for key in first_value}
-    if any("debt" in key or "cash" in key for key in first_keys):
-        latest = max(balance_sheet.keys())
-        return {_normalize(k): v for k, v in balance_sheet[latest].items()}
+    if any("debt" in key or "cash" in key or "asset" in key for key in first_keys):
+        latest = _max_period(balance_sheet.keys())
+        return {_normalize(k): v for k, v in (balance_sheet[latest] or {}).items()}
 
     # Metric-major compatibility: {line item: {period: value}}
     result: Dict[str, Any] = {}
     for metric, observations in balance_sheet.items():
         if isinstance(observations, dict) and observations:
-            latest = max(observations.keys())
+            latest = _max_period(observations.keys())
             result[_normalize(metric)] = observations[latest]
     return result
 
@@ -114,12 +128,16 @@ def _first_number(row: Dict[str, Any], labels: Sequence[str]) -> Optional[float]
             numeric = float(value)
         except (TypeError, ValueError):
             continue
-        if numeric == numeric:
+        if numeric == numeric and numeric not in (float("inf"), float("-inf")):
             return numeric
     return None
 
 
-def _extract_debt_from_row(row: Dict[str, Any]) -> Optional[float]:
+def _extract_debt_from_row(
+    row: Dict[str, Any],
+    *,
+    fallback_row: Optional[Dict[str, Any]] = None,
+) -> Optional[float]:
     total_debt = _first_number(row, DEBT_LABELS)
     if total_debt is not None:
         return total_debt
@@ -127,6 +145,11 @@ def _extract_debt_from_row(row: Dict[str, Any]) -> Optional[float]:
     long_term = _first_number(row, LONG_DEBT_LABELS)
     if current is None and long_term is None:
         return None
+    if fallback_row is not None:
+        if long_term is None and _first_number(fallback_row, LONG_DEBT_LABELS) is not None:
+            return None
+        if current is None and _first_number(fallback_row, CURRENT_DEBT_LABELS) is not None:
+            return None
     return (current or 0.0) + (long_term or 0.0)
 
 
@@ -143,7 +166,11 @@ def extract_debt_and_cash(
         if isinstance(ttm_balance, dict) and isinstance(ttm_balance.get("row"), dict)
         else None
     )
-    total_debt = _extract_debt_from_row(q_row) if q_row is not None else None
+    total_debt = (
+        _extract_debt_from_row(q_row, fallback_row=annual_row)
+        if q_row is not None
+        else None
+    )
     if total_debt is None:
         total_debt = _extract_debt_from_row(annual_row)
     if total_debt is None:
@@ -218,7 +245,11 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
     ) or not info.get("sharesOutstanding") or info.get("beta") is None
     if needs_live_quote:
         stock = yf.Ticker(ticker)
-        info = {**info, **(stock.info or {})}
+        try:
+            live_info = stock.info or {}
+        except Exception:
+            live_info = {}
+        info = {**info, **live_info}
     share_price = _latest_market_price(stock, info)
     beta = info.get("beta")
     if beta is None:
@@ -332,11 +363,19 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         balance_sheet, ttm_balance=ttm_balance
     )
     ebit_icr, interest_icr = extract_ebit_and_interest(income_statement)
-    interest_expense = (
+    raw_interest = (
         anchor.get("interest_expense")
         if anchor.get("interest_expense") is not None
         else interest_icr
     )
+    interest_expense: Optional[float] = None
+    if raw_interest is not None:
+        try:
+            parsed_int = float(raw_interest)
+            if parsed_int == parsed_int and parsed_int not in (float("inf"), float("-inf")):
+                interest_expense = abs(parsed_int)
+        except (TypeError, ValueError):
+            interest_expense = None
     ebit = base_ebit if base_ebit is not None else ebit_icr
     outstanding_bonds = state.get("outstanding_bonds") or []
 
@@ -345,7 +384,7 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
     else:
         debt_results = calculate_cost_of_debt(
             ebit=ebit,
-            interest_expense=interest_expense,
+            interest_expense=interest_expense if interest_expense is not None else 0.0,
             outstanding_bonds=outstanding_bonds or None,
             risk_free_rate=risk_free_rate,
             marginal_tax_rate=MARGINAL_TAX_RATE,

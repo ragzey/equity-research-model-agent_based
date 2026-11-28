@@ -43,9 +43,17 @@ def _normalize(value: Any) -> str:
 
 
 def _period_sort_key(value: Any) -> Tuple[int, str]:
-    if isinstance(value, (date, datetime)):
+    if isinstance(value, datetime):
+        return (1, value.date().isoformat())
+    if isinstance(value, date):
         return (1, value.isoformat())
-    return (0, str(value))
+    text = str(value).strip()
+    if len(text) >= 10:
+        try:
+            return (1, date.fromisoformat(text[:10]).isoformat())
+        except ValueError:
+            pass
+    return (0, text)
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -55,7 +63,7 @@ def _as_float(value: Any) -> Optional[float]:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number:
+    if number != number or number in (float("inf"), float("-inf")):
         return None
     return number
 
@@ -63,7 +71,10 @@ def _as_float(value: Any) -> Optional[float]:
 def _period_rows(statement: Optional[Dict[Any, Any]]) -> List[Tuple[Any, Dict[str, Any]]]:
     if not statement:
         return []
-    first_value = next(iter(statement.values()), None)
+    first_value = next(
+        (v for v in statement.values() if isinstance(v, dict) and v),
+        None,
+    )
     if not isinstance(first_value, dict):
         return []
     inner = {_normalize(key) for key in first_value}
@@ -75,6 +86,9 @@ def _period_rows(statement: Optional[Dict[Any, Any]]) -> List[Tuple[Any, Dict[st
             "inventory",
             "payable",
             "ppe",
+            "property plant",
+            "debt",
+            "asset",
             "cash",
             "revenue",
             "cost of",
@@ -154,13 +168,14 @@ def _ratio(numer: Optional[float], denom: Optional[float]) -> Optional[float]:
     return numer / denom * DAYS
 
 
-def clip_sales_to_capital(value: Any, fallback: float) -> float:
+def clip_sales_to_capital(value: Any, fallback: Optional[float]) -> float:
+    default = 1.8 if fallback is None else float(fallback)
     try:
         number = float(value)
     except (TypeError, ValueError):
-        number = float(fallback)
-    if number != number:
-        number = float(fallback)
+        number = default
+    if number != number or number in (float("inf"), float("-inf")):
+        number = default
     return min(STC_CAP, max(STC_FLOOR, number))
 
 
@@ -257,6 +272,8 @@ def measure_operating_cycle(
     dso = _ratio(receivables, revenue)
     if inventory is None:
         dio = 0.0 if receivables is not None else None
+    elif inventory == 0:
+        dio = 0.0
     else:
         dio = _ratio(inventory, cogs)
     dpo = _ratio(payables, cogs if cogs is not None else revenue)
@@ -274,6 +291,8 @@ def measure_operating_cycle(
     prior_inventory = _match(prior_bs, INVENTORY_LABELS, contains=("inventory",))
     if prior_inventory is None:
         prior_dio = 0.0 if prior_dso is not None else None
+    elif prior_inventory == 0:
+        prior_dio = 0.0
     else:
         prior_dio = _ratio(prior_inventory, prior_cogs)
     prior_dpo = _ratio(

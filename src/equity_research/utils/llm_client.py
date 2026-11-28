@@ -34,7 +34,7 @@ PROVIDERS = ("openai", "gemini")
 _API_KEY: ContextVar[Optional[str]] = ContextVar("desk_llm_api_key", default=None)
 _MODEL: ContextVar[Optional[str]] = ContextVar("desk_llm_model", default=None)
 _PROVIDER: ContextVar[Optional[str]] = ContextVar("desk_llm_provider", default=None)
-_ENV_LOCK = threading.Lock()
+_ENV_LOCK = threading.RLock()
 _ENV_KEYS = (
     "OPENAI_API_KEY",
     "OPENAI_MODEL",
@@ -46,9 +46,9 @@ _ENV_KEYS = (
 MISSING_KEY_MESSAGE = (
     "This research desk requires an OpenAI or Gemini API key for agent reasoning. "
     "Paste a key in the GUI, pass --openai-api-key, or set OPENAI_API_KEY / "
-    "GEMINI_API_KEY. WACC and DCF stay in Python; Competitive, Qualitative, "
-    "the industry/macro analyst, the operations analyst, the assumption architect, the assumption "
-    "reviewer, the writer, and the independent auditor must call the model."
+    "GEMINI_API_KEY. WACC, DCF, operations, and growth-path stay in Python; "
+    "Competitive, Qualitative, industry/macro, company/products, valuation-mix, "
+    "assumption architect, assumption reviewer, writer, and independent auditor must call the model."
 )
 
 
@@ -145,14 +145,25 @@ def _env_api_key(provider: str) -> str:
         os.getenv("GOOGLE_API_KEY")
     )
     if provider == "gemini":
-        return gemini_key or openai_key
-    return openai_key or gemini_key
+        if gemini_key:
+            return gemini_key
+        if openai_key and not openai_key.startswith("sk-"):
+            return openai_key
+        return ""
+    if openai_key:
+        return openai_key
+    if gemini_key and not (gemini_key.startswith("AIza") or gemini_key.startswith("AQ.")):
+        return gemini_key
+    return ""
 
 
 def resolve_llm() -> Tuple[str, str, str]:
     ctx_key = _clean_api_key(_API_KEY.get())
     ctx_model = _clean_model(_MODEL.get())
-    explicit = _PROVIDER.get() or os.getenv("LLM_PROVIDER")
+    ctx_provider = _PROVIDER.get()
+    # If caller supplied an explicit session key without an explicit session provider,
+    # infer provider from the session key/model rather than a stale env LLM_PROVIDER.
+    explicit = ctx_provider or (None if ctx_key else os.getenv("LLM_PROVIDER"))
     probe_key = ctx_key or _clean_api_key(os.getenv("OPENAI_API_KEY")) or _clean_api_key(
         os.getenv("GEMINI_API_KEY")
     ) or _clean_api_key(os.getenv("GOOGLE_API_KEY"))
@@ -285,6 +296,14 @@ def parse_json_object(text: str) -> Optional[Dict[str, Any]]:
     if not text or not str(text).strip():
         return None
     payload = str(text).strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", payload, re.DOTALL)
+    if fenced:
+        try:
+            val = json.loads(fenced.group(1))
+            if isinstance(val, dict):
+                return val
+        except json.JSONDecodeError:
+            pass
     if payload.startswith("```"):
         payload = re.sub(r"^```(?:json)?\s*", "", payload)
         payload = re.sub(r"\s*```$", "", payload)
@@ -292,15 +311,17 @@ def parse_json_object(text: str) -> Optional[Dict[str, Any]]:
         value = json.loads(payload)
         return value if isinstance(value, dict) else None
     except json.JSONDecodeError:
-        start = payload.find("{")
-        end = payload.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            value = json.loads(payload[start : end + 1])
-            return value if isinstance(value, dict) else None
-        except json.JSONDecodeError:
-            return None
+        decoder = json.JSONDecoder()
+        idx = payload.find("{")
+        while idx != -1:
+            try:
+                obj, _ = decoder.raw_decode(payload[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+            idx = payload.find("{", idx + 1)
+        return None
 
 
 def _error_from_response(response: requests.Response, provider: str) -> str:
@@ -349,6 +370,7 @@ def chat_text(
     use_reasoning_none = _use_reasoning_none(model, provider)
     last_error = f"{provider} request failed."
     retried_transient = False
+    retried_network = False
     for _attempt in range(5):
         body: Dict[str, Any] = {
             "model": model,
@@ -393,7 +415,7 @@ def chat_text(
                 use_reasoning_none = False
                 continue
             if (
-                response.status_code in {429, 500, 502, 503}
+                response.status_code in {429, 500, 502, 503, 504}
                 and not retried_transient
             ):
                 retried_transient = True
@@ -417,7 +439,8 @@ def chat_text(
         except Exception as exc:
             last_error = redact_secrets(str(exc) or f"{provider} request failed.")
             logger.exception("LLM chat call failed.")
-            if _attempt == 0:
+            if not retried_network:
+                retried_network = True
                 time.sleep(0.5)
                 continue
             if required:

@@ -125,7 +125,7 @@ def aggregator_node(state: EquityResearchState) -> Dict[str, Any]:
                 logger.info("Stored %d structured bond YTM quote(s) on ledger.", len(bond_quotes))
             else:
                 logger.warning("Finnhub returned no usable bond quotes; outstanding_bonds=None.")
-        except ValueError as exc:
+        except Exception as exc:
             logger.warning("Finnhub bond pull skipped: %s", exc)
             updates["outstanding_bonds"] = None
     else:

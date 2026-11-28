@@ -106,6 +106,8 @@ def _yahoo_recommended_symbols(ticker: str) -> List[Dict[str, Any]]:
                 continue
             try:
                 score = float(item.get("score") or 0.0)
+                if not math.isfinite(score):
+                    score = 0.0
             except (TypeError, ValueError):
                 score = 0.0
             rows.append(
@@ -147,7 +149,7 @@ def discover_peer_candidates(ticker: str) -> Dict[str, Any]:
     """
     clean = ticker.strip().upper()
     cached = cache_get("peer_discovery", clean, TTL_PEERS)
-    if isinstance(cached, dict) and cached.get("target") == clean:
+    if isinstance(cached, dict) and cached.get("target") == clean and cached.get("candidates"):
         logger.info("Using cached peer candidates for %s", clean)
         return cached
 
@@ -190,7 +192,8 @@ def discover_peer_candidates(ticker: str) -> Dict[str, Any]:
         "candidates": candidates,
         "sources_used": sources_used,
     }
-    cache_set("peer_discovery", clean, result)
+    if candidates:
+        cache_set("peer_discovery", clean, result)
     logger.info(
         "Discovered %d peer candidate(s) for %s from %s",
         len(candidates),
@@ -208,7 +211,8 @@ def score_peer(
     """Higher is a better operating-company comparable."""
     if is_passive_vehicle(candidate_meta):
         return -1_000.0
-    score = float(yahoo_score or 0.0) * 10.0
+    ys = float(yahoo_score or 0.0)
+    score = (ys if math.isfinite(ys) else 0.0) * 10.0
     target_industry = str(target_meta.get("industry") or "").strip().lower()
     peer_industry = str(candidate_meta.get("industry") or "").strip().lower()
     target_sector = str(target_meta.get("sector") or "").strip().lower()

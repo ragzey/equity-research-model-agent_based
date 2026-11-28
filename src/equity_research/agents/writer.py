@@ -994,6 +994,7 @@ def _write_gui_sidecar(
         "operations_packet": state.get("operations_packet"),
         "growth_path_packet": state.get("growth_path_packet"),
         "valuation_mix_packet": state.get("valuation_mix_packet"),
+        "assumption_audit": state.get("assumption_audit"),
         "architect_choices": overrides.get("architect_choices"),
         "report_pack": pack,
         "memo_name": report_path.name,
@@ -1176,7 +1177,7 @@ The published rating uses the reviewer- and assumption-auditor-accepted base pat
 
 The competitive analyst selected **{peer_names}** ({peer_selection.get("mode") or "auto"}). {peer_rationale}
 
-Peer-median EV/EBITDA is the market cross-check ({relative_method}). When available it is weighted 30% against the DCF.
+Peer-median EV/EBITDA is the market cross-check ({relative_method}). When available it is weighted {_fmt_percent(pack.get("relative_weight")) if pack.get("relative_weight") is not None else "30.00%"} against the DCF.
 
 {_peer_table(state.get("peer_comparison_matrix") or {})}
 

@@ -7,7 +7,7 @@ from typing import Iterable, List
 
 ISIN_PATTERN = re.compile(r"\b([A-Z]{2}[A-Z0-9]{9}[0-9])\b")
 LABELED_CUSIP_PATTERN = re.compile(
-    r"CUSIP(?:\s*(?:NO\.?|NUMBER|#|:))?\s*[:\-]?\s*([0-9A-Z]*\d[0-9A-Z]*)\b"
+    r"CUSIP(?:\s*(?:NO\.?|NUMBER|#|:))?\s*[:\-]?\s*([0-9A-Z\-]{9,11})\b"
 )
 DEBT_MARKERS = (
     "debenture",
@@ -55,8 +55,33 @@ def is_valid_isin(value: str) -> bool:
     return candidate[11] == isin_check_digit(candidate[:11])
 
 
+def cusip_check_digit(body8: str) -> str:
+    """Return the ANSI X9.6 mod-10 check digit for an 8-character CUSIP base."""
+    total = 0
+    for idx, ch in enumerate(body8.upper()):
+        if ch.isdigit():
+            val = int(ch)
+        elif "A" <= ch <= "Z":
+            val = ord(ch) - 55
+        else:
+            raise ValueError("Invalid CUSIP character.")
+        if idx % 2 == 1:
+            val *= 2
+        total += val // 10 + val % 10
+    return str((10 - (total % 10)) % 10)
+
+
+def is_valid_cusip(value: str) -> bool:
+    clean = value.strip().upper().replace(" ", "").replace("-", "")
+    if len(clean) != 9 or not re.fullmatch(r"[0-9A-Z]{8}[0-9]", clean):
+        return False
+    if not any(ch.isdigit() for ch in clean[:8]):
+        return False
+    return clean[8] == cusip_check_digit(clean[:8])
+
+
 def cusip_to_isin(cusip: str, country: str = "US") -> str:
-    clean = cusip.strip().upper().replace(" ", "")
+    clean = cusip.strip().upper().replace(" ", "").replace("-", "")
     if len(clean) != 9 or not re.fullmatch(r"[0-9A-Z]{9}", clean):
         raise ValueError("CUSIP must be 9 alphanumeric characters.")
     body = f"{country.upper()}{clean}"
@@ -97,8 +122,8 @@ def extract_bond_isins(text: str, limit: int = MAX_ISINS) -> List[str]:
             _add(match.group(1))
 
     for match in LABELED_CUSIP_PATTERN.finditer(upper):
-        cusip = match.group(1)
-        if len(cusip) != 9:
+        cusip = match.group(1).replace("-", "")
+        if not is_valid_cusip(cusip):
             continue
         context = _context(upper, match.start(), match.end())
         if not _has_debt_context(context):

@@ -18,6 +18,7 @@ from ..prompts.desk import AUDITOR_SYSTEM, AUDITOR_USER
 from ..tools.operating_cycle import operating_cycle_ledger
 from ..tools.pdf_memo import write_memo_pdf
 from ..tools.report_pack import build_report_pack
+from ..tools.valuation_mix import mix_ledger as format_mix_ledger
 from ..tools.web_research import web_research_blob
 from ..utils.grounding import contains_web_link
 from ..utils.llm_client import LLMCallError, chat_json
@@ -90,10 +91,32 @@ _KNOWN_TOKENS = {
     "WTO",
     "ECB",
     "OECD",
+    "TTM",
+    "SBC",
+    "RSU",
+    "RSUS",
+    "ASC",
+    "CAPEX",
+    "OPEX",
+    "COO",
+    "AI",
+    "API",
+    "GPU",
+    "CPU",
+    "ARR",
+    "NRR",
+    "GMV",
+    "IPO",
+    "NOL",
+    "NOLS",
+    "REIT",
+    "REITS",
+    "ETF",
+    "ETFS",
 }
 _TICKER_RE = re.compile(r"\b[A-Z]{2,5}\b")
 _PT_RE = re.compile(
-    r"(12-month price target of )(\$[0-9,]+\.\d{2})",
+    r"(?<!Street )(?<!mean )(?<!median )(?<!bear )(?<!bear-case )(?<!bull )(?<!bull-case )(12-month price target of )(\$[0-9,]+\.\d{2})",
     re.IGNORECASE,
 )
 _STREET_MEAN_PT_RE = re.compile(
@@ -109,7 +132,7 @@ _LAST_PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 _WACC_RE = re.compile(
-    r"(WACC of )(\d+\.\d{2}%)",
+    r"(?<!terminal )(?<!mature )(?<!perpetual )(?<!base )(WACC of )(\d+\.\d{2}%)",
     re.IGNORECASE,
 )
 _WACC_LIST_RE = re.compile(
@@ -524,7 +547,15 @@ def _audit_packets(state: EquityResearchState, pack: Dict[str, Any]) -> Dict[str
             "price_target_12m": pack.get("price_target_12m"),
             "model_rating": pack.get("model_rating"),
             "dcf_value": pack.get("dcf_value"),
+            "relative_value": pack.get("relative_value"),
+            "dcf_weight": pack.get("dcf_weight"),
+            "relative_weight": pack.get("relative_weight"),
             "wacc": pack.get("wacc"),
+            "terminal_wacc": dcf.get("terminal_wacc_applied"),
+            "cost_of_equity": pack.get("cost_of_equity"),
+            "shares_outstanding": pack.get("shares_outstanding"),
+            "sbc_to_revenue": pack.get("sbc_to_revenue"),
+            "net_share_cagr": pack.get("net_share_cagr"),
             "year1_eps": pack.get("year1_eps"),
             "street_target_mean": (pack.get("street") or {}).get("target_mean"),
             "thesis_spine": (pack.get("thesis") or {}).get("spine"),
@@ -574,8 +605,26 @@ def _replace_heading_block(memo: str, heading: str, body: str) -> str:
     )
     if not pattern.search(memo):
         return memo
-    replacement = r"\1\2" + body.strip() + "\n"
-    return pattern.sub(replacement, memo, count=1)
+    clean_body = re.sub(r"(?m)^#{1,6}\s+", "", body.strip())
+
+    def _sub(match: re.Match[str]) -> str:
+        existing = match.group(3)
+        # Preserve any leading Markdown table under the heading (e.g., ### Company products).
+        lines = existing.splitlines()
+        table_lines: List[str] = []
+        for line in lines:
+            if line.strip().startswith("|"):
+                table_lines.append(line)
+            elif table_lines:
+                break
+            elif not line.strip():
+                continue
+            else:
+                break
+        prefix_table = ("\n".join(table_lines) + "\n\n") if table_lines else ""
+        return f"{match.group(1)}{match.group(2)}{prefix_table}{clean_body}\n"
+
+    return pattern.sub(_sub, memo, count=1)
 
 
 def _append_audit_section(memo: str, report: Dict[str, Any]) -> str:
@@ -634,7 +683,11 @@ def _rewrite_outputs(
         return str(path), state.get("final_equity_memo_pdf_path")
 
 
-def _patch_sidecar(memo_path: Optional[str], audit_report: Dict[str, Any]) -> None:
+def _patch_sidecar(
+    memo_path: Optional[str],
+    audit_report: Dict[str, Any],
+    updates: Optional[Dict[str, Any]] = None,
+) -> None:
     if not memo_path:
         return
     sidecar = Path(memo_path).with_name(
@@ -649,6 +702,16 @@ def _patch_sidecar(memo_path: Optional[str], audit_report: Dict[str, Any]) -> No
     if not isinstance(payload, dict):
         return
     payload["audit_report"] = audit_report
+    for key in (
+        "peer_selection",
+        "industry_macro_packet",
+        "company_products_packet",
+        "operations_packet",
+        "growth_path_packet",
+        "valuation_mix_packet",
+    ):
+        if updates and updates.get(key) is not None:
+            payload[key] = updates[key]
     sidecar.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 
@@ -689,16 +752,20 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     if evidence_fix is not None:
         updates["qualitative_evidence"] = evidence_fix
 
-    model_check = post_quant_reviewer_node(state)
-    model_findings = [
-        _finding(
-            "quant",
-            str(item.get("code") or "MODEL"),
-            str(item.get("message") or ""),
-        )
-        for item in (model_check.get("review_findings") or [])
-        if item.get("severity") in {"error", "high_warning"}
-    ]
+    val_method = pack.get("valuation_method") or state.get("valuation_method")
+    if val_method == "unsupported_financial" or state.get("is_financial"):
+        model_findings = []
+    else:
+        model_check = post_quant_reviewer_node(state)
+        model_findings = [
+            _finding(
+                "quant",
+                str(item.get("code") or "MODEL"),
+                str(item.get("message") or ""),
+            )
+            for item in (model_check.get("review_findings") or [])
+            if item.get("severity") in {"error", "high_warning"}
+        ]
     python_findings.extend(model_findings)
 
     memo_path = state.get("final_equity_memo_path")
@@ -904,6 +971,7 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         for part in (
             filing,
             json.dumps(mix_packet.get("metrics") or {}, default=str),
+            format_mix_ledger(mix_packet.get("metrics") or {}),
             str(mix_packet.get("narrative") or ""),
             str((mix_packet.get("mix_view") or {}).get("evidence") or ""),
         )
@@ -1002,9 +1070,15 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
             memo_text, "### Why this differs from Street", writer_thesis
         )
         corrections.append("Rewrote thesis why-paragraph against ledger evidence.")
+    writer_rewrote = bool(writer_qual or writer_outlook or writer_desk or writer_thesis)
     agent_blocks["writer"] = {
         "action": writer.get("action")
-        or ("correct" if any(item.get("corrected") for item in python_findings if item["agent"] == "writer") else "pass"),
+        or (
+            "correct"
+            if writer_rewrote
+            or any(item.get("corrected") for item in python_findings if item["agent"] == "writer")
+            else "pass"
+        ),
         "findings": [item for item in python_findings if item["agent"] == "writer"]
         + _issues(writer, "writer"),
     }
@@ -1035,6 +1109,7 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     _patch_sidecar(
         updates.get("final_equity_memo_path") or memo_path,
         audit_report,
+        updates=updates,
     )
 
     issue_count = len(audit_report["findings"])

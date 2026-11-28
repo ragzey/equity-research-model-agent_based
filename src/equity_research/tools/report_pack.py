@@ -67,7 +67,7 @@ def price_target_12m(
     ke = _finite(cost_of_equity)
     if value is None or ke is None:
         return None
-    dividend = _finite(indicated_dividend) or 0.0
+    dividend = max(_finite(indicated_dividend) or 0.0, 0.0)
     return value * (1.0 + ke) - dividend
 
 
@@ -239,7 +239,8 @@ def _relative_block(state: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[str, 
     ticker = str(state.get("ticker") or "").strip().upper()
     competitors = matrix.get("competitors") or []
     medians = matrix.get("peer_medians") or {}
-    metrics = (matrix.get("metrics") or {}).get(ticker) or {}
+    target = matrix.get("target") or ticker
+    metrics = (matrix.get("metrics") or {}).get(target) or (matrix.get("metrics") or {}).get(ticker) or {}
     if not competitors:
         return {"result": None, "reason": "No peer group supplied."}
     peer_median = _finite(medians.get("ev_to_ebitda"))
@@ -424,7 +425,7 @@ def _assumption_rows(
         },
         {
             "item": "High-growth years",
-            "value": str(applied.get("high_growth_years") or "N/A"),
+            "value": str(applied["high_growth_years"]) if applied.get("high_growth_years") is not None else "N/A",
             "justification": str(
                 rationales.get("high_growth_horizon")
                 or "Lifecycle default for the classified firm type."
@@ -436,7 +437,7 @@ def _assumption_rows(
         },
         {
             "item": "Transition years",
-            "value": str(applied.get("transition_years") or "N/A"),
+            "value": str(applied["transition_years"]) if applied.get("transition_years") is not None else "N/A",
             "justification": "Linear fade from high-growth to terminal margin, growth and WACC.",
             "source": "Firm classifier",
         },
@@ -612,7 +613,11 @@ def _assumption_rows(
         },
         {
             "item": "Marginal tax rate",
-            "value": _fmt_pct(cost_of_debt.get("marginal_tax_rate_applied") or 0.21),
+            "value": _fmt_pct(
+                cost_of_debt["marginal_tax_rate_applied"]
+                if cost_of_debt.get("marginal_tax_rate_applied") is not None
+                else 0.21
+            ),
             "justification": "U.S. statutory federal rate applied to after-tax Kd and NOPAT. Not a cash tax forecast.",
             "source": "Desk policy",
         },
@@ -751,23 +756,35 @@ def build_report_pack(state: Dict[str, Any]) -> Dict[str, Any]:
     verified = bool(state.get("is_math_verified"))
     raw_dcf = _finite(state.get("calculated_dcf_value"))
     dcf_value = _floor_zero(raw_dcf)
-    share_price = _finite(inputs.get("share_price"))
+    share_price = _finite(
+        inputs.get("share_price")
+        if inputs.get("share_price") is not None
+        else (info.get("currentPrice") or info.get("regularMarketPrice"))
+    )
     ke = _finite(summary.get("cost_of_equity"))
     dividend = _finite(
         inputs.get("indicated_dividend")
-        or info.get("dividendRate")
-        or info.get("trailingAnnualDividendRate")
+        if inputs.get("indicated_dividend") is not None
+        else (info.get("dividendRate") or info.get("trailingAnnualDividendRate"))
     )
-    market_cap = _finite(inputs.get("market_cap"))
+    market_cap = _finite(
+        inputs.get("market_cap")
+        if inputs.get("market_cap") is not None
+        else info.get("marketCap")
+    )
     debt = _finite(inputs.get("total_debt")) or 0.0
     cash = _finite(inputs.get("cash_and_equivalents")) or 0.0
-    shares = _finite(inputs.get("shares_outstanding"))
+    shares = _finite(
+        inputs.get("shares_outstanding")
+        if inputs.get("shares_outstanding") is not None
+        else info.get("sharesOutstanding")
+    )
     market_ev = (market_cap + debt - cash) if market_cap is not None else None
     relative_info = _relative_block(state, inputs)
     relative_result = relative_info.get("result")
     relative_value = None
     if isinstance(relative_result, dict):
-        relative_value = _finite(relative_result.get("implied_price"))
+        relative_value = _floor_zero(_finite(relative_result.get("implied_price")))
 
     if valuation_method == "unsupported_financial":
         fair_value = None
@@ -971,7 +988,11 @@ def _pnl_forecast_rows(
                 "stage": "reported",
                 "revenue": base_rev,
                 "ebit": base_ebit,
-                "operating_margin": (base_ebit / base_rev) if base_rev else None,
+                "operating_margin": (
+                    (base_ebit / base_rev)
+                    if (base_rev and base_ebit is not None)
+                    else None
+                ),
                 "net_income": _finite(applied.get("base_net_income")),
                 "eps": _finite(applied.get("base_eps")),
                 "eps_basis": eps_basis,

@@ -224,7 +224,10 @@ def qualitative_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
 
     if not item_1a and not item_7:
         chunks = state.get("sec_filing_chunks") or []
-        if len(chunks) >= 2:
+        if len(chunks) >= 3:
+            item_1a = str(chunks[1] or "")
+            item_7 = str(chunks[2] or "")
+        elif len(chunks) == 2:
             item_1a = str(chunks[0] or "")
             item_7 = str(chunks[1] or "")
 

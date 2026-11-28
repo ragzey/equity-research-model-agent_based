@@ -182,7 +182,7 @@ def resolve_diluted_shares(
         )
         if matches_cap or implied <= basic * MAX_STATEMENT_OVERHANG_RATIO:
             best_shares = implied
-            if matches_cap and implied > basic * MAX_STATEMENT_OVERHANG_RATIO:
+            if matches_cap and implied > basic * 1.15:
                 # Dual/multi-class structure: implied shares represent all common
                 # share classes combined, not RSU/option dilution overhang.
                 effective_basic = implied
@@ -275,6 +275,21 @@ def _latest_cashflow_metrics(
     return None, None, None
 
 
+def _latest_annual_revenue_ebit(
+    income_statement: Optional[Dict[Any, Any]],
+) -> Tuple[Optional[float], Optional[float]]:
+    rows = _period_major_rows(
+        income_statement, ("revenue", "ebit", "operating income", "shares", "eps")
+    )
+    for period in sorted(rows, key=_period_sort_key, reverse=True):
+        row = rows[period]
+        rev = _value_for_labels(row, ("total revenue", "revenue"))
+        ebit = _value_for_labels(row, ("ebit", "operating income", "operatingincome"))
+        if rev is not None and rev > 0:
+            return rev, ebit
+    return None, None
+
+
 def measure_share_dilution(
     income_statement: Optional[Dict[Any, Any]],
     cash_flow_statement: Optional[Dict[Any, Any]],
@@ -286,8 +301,10 @@ def measure_share_dilution(
 ) -> Dict[str, Any]:
     """Compute SBC burden, buyback coverage, and historical net dilution regime."""
     sbc, buybacks, issuance = _latest_cashflow_metrics(cash_flow_statement)
-    rev = _finite(base_revenue)
-    ebit = _finite(base_ebit)
+    annual_rev, annual_ebit = _latest_annual_revenue_ebit(income_statement)
+    # Match annual cash-flow SBC against annual revenue/EBIT when available.
+    rev = annual_rev if (annual_rev is not None and annual_rev > 0) else _finite(base_revenue)
+    ebit = annual_ebit if annual_ebit is not None else _finite(base_ebit)
     cap = _finite(market_cap)
 
     sbc_to_revenue = (sbc / rev) if (sbc is not None and rev and rev > 0) else None

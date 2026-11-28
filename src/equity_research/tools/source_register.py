@@ -148,12 +148,20 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
         or info.get("forwardEps")
     ):
         n_analysts = street.get("n_analysts")
+        valid_n = None
+        if n_analysts is not None:
+            try:
+                nf = float(n_analysts)
+                if nf == nf and nf not in (float("inf"), float("-inf")):
+                    valid_n = int(nf)
+            except (TypeError, ValueError):
+                valid_n = None
         rows.append(
             _row(
                 "Street consensus",
                 (
                     "Yahoo targetMeanPrice, forwardEps, and analyst count"
-                    + (f" ({int(n_analysts)} analysts)" if n_analysts is not None else "")
+                    + (f" ({valid_n} analysts)" if valid_n is not None else "")
                     + ". Not management guidance."
                 ),
                 "Yahoo Finance",
@@ -194,7 +202,7 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
             _row(
                 "Default spreads",
                 f"Damodaran synthetic rating spreads as-of {as_of or 'local snapshot'}.",
-                str(details.get("source") or "data/damodaran_spreads.json"),
+                str(details.get("damodaran_spreads_source") or details.get("source") or "data/damodaran_spreads.json"),
                 "",
                 "Cost of debt when TRACE quotes are unavailable",
             )
@@ -284,9 +292,10 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
         _row(
             "Narrative agents",
             (
-                "Competitive, Qualitative, industry/macro, company/products, operations, growth-path, valuation-mix, assumption architect, "
+                "Competitive, Qualitative, industry/macro, company/products, valuation-mix, assumption architect, "
                 "assumption reviewer, assumption auditor, writer, and memo auditor call OpenAI or "
-                "Gemini on ledger evidence. They may not invent tickers, URLs, or DCF "
+                "Gemini on ledger evidence (operations and growth-path run deterministically in Python). "
+                "They may not invent tickers, URLs, or DCF "
                 "inputs. Market/industry/firm URLs appear only when Python fetched an "
                 "allowlisted page. The architect may only pick Python menu labels. The assumption "
                 "auditor may revert labels to baseline; the memo auditor may correct narrative "
@@ -300,6 +309,10 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
     return rows
 
 
+def _clean_cell(text: Any) -> str:
+    return " ".join(str(text or "").split()).replace("|", "\\|")
+
+
 def sources_markdown(rows: Optional[List[Dict[str, str]]]) -> str:
     if not rows:
         return "No sourced inputs were recorded on the ledger for this run."
@@ -308,16 +321,16 @@ def sources_markdown(rows: Optional[List[Dict[str, str]]]) -> str:
         "|---|---|---|---|",
     ]
     for row in rows:
-        detail = row.get("detail") or ""
+        detail = _clean_cell(row.get("detail") or "")
         url = (row.get("url") or "").strip()
         if url:
             detail = f"{detail} [link]({url})"
         lines.append(
             "| {item} | {detail} | {source} | {used_for} |".format(
-                item=row.get("item") or "",
+                item=_clean_cell(row.get("item")),
                 detail=detail,
-                source=row.get("source") or "",
-                used_for=row.get("used_for") or "",
+                source=_clean_cell(row.get("source")),
+                used_for=_clean_cell(row.get("used_for")),
             )
         )
     return "\n".join(lines)

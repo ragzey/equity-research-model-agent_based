@@ -66,9 +66,18 @@ def extract_street_snapshot(
     revenue_source = str(consensus.get("source") or "")
     revenue_growth = _finite(consensus.get("growth"))
     forward_growth = revenue_growth if _is_forward_growth_source(revenue_source) else None
-    forward_eps = _finite(consensus.get("forward_eps")) or _finite(
-        info.get("forwardEps") or info.get("epsForward")
+    cons_feps = _finite(consensus.get("forward_eps"))
+    forward_eps = (
+        cons_feps
+        if cons_feps is not None
+        else _finite(
+            info.get("forwardEps")
+            if info.get("forwardEps") is not None
+            else info.get("epsForward")
+        )
     )
+    cons_eg = _finite(consensus.get("eps_growth"))
+    eps_growth = cons_eg if cons_eg is not None else _finite(info.get("earningsGrowth"))
     return {
         "target_mean": _positive(info.get("targetMeanPrice")),
         "target_median": _positive(info.get("targetMedianPrice")),
@@ -81,8 +90,7 @@ def extract_street_snapshot(
         "trailing_eps": _finite(info.get("trailingEps") or info.get("epsTrailingTwelveMonths")),
         "forward_pe": _finite(info.get("forwardPE")),
         "trailing_pe": _finite(info.get("trailingPE")),
-        "eps_growth": _finite(consensus.get("eps_growth"))
-        or _finite(info.get("earningsGrowth")),
+        "eps_growth": eps_growth,
         "revenue_growth": revenue_growth,
         "revenue_growth_source": revenue_source or None,
         "revenue_growth_label": consensus.get("label"),
@@ -170,7 +178,7 @@ def build_thesis_spine(comparison: Dict[str, Any]) -> str:
     pt = rows.get("12-month price target") or {}
     eps = rows.get("Year-1 EPS") or {}
     growth = rows.get("Near-term sales growth") or {}
-    n_analysts = comparison.get("n_analysts")
+    n_analysts = _finite(comparison.get("n_analysts"))
     parts: List[str] = []
     if pt.get("street") is not None and pt.get("model") is not None:
         count = (
@@ -180,8 +188,9 @@ def build_thesis_spine(comparison: Dict[str, Any]) -> str:
         )
         gap = pt.get("gap")
         gap_text = f" ({gap:+.1%})" if gap is not None else ""
+        pt_kind = "mean" if comparison.get("target_mean") is not None else "median"
         parts.append(
-            f"The Street mean 12-month target is ${pt['street']:,.2f}{count} "
+            f"The Street {pt_kind} 12-month target is ${pt['street']:,.2f}{count} "
             f"versus this model's ${pt['model']:,.2f}{gap_text}."
         )
     elif pt.get("model") is not None:

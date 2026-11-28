@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 # Scheme-less www. still counts. Do not treat [Item 1A] prefixes as links.
 _WEB_LINK_RE = re.compile(r"(?i)(?:https?://|ftp://|www\.)")
-_URL_TOKEN_RE = re.compile(r"(?i)\b(?:https?://|ftp://|www\.)[^\s)>\]]+")
+_URL_TOKEN_RE = re.compile(r"(?i)(?:https?://|ftp://|www\.)[^\s)>\]]+")
 
 
 def contains_web_link(text: Optional[str]) -> bool:
@@ -54,14 +54,14 @@ def hostname_of(url: Optional[str]) -> str:
     raw = str(url or "").strip()
     if raw.lower().startswith("www."):
         raw = "https://" + raw
-    host = (urlparse(raw).netloc or "").lower()
+    host = (urlparse(raw).hostname or "").lower()
     if host.startswith("www."):
         host = host[4:]
     return host
 
 
 def url_on_ledger(url: Optional[str], allowed: Optional[Iterable[str]] = None) -> bool:
-    """True when url matches a fetched ledger URL (normalized, or same path prefix)."""
+    """True when url exactly matches a normalized fetched ledger URL."""
     target = normalize_url(url)
     if not target:
         return False
@@ -69,7 +69,7 @@ def url_on_ledger(url: Optional[str], allowed: Optional[Iterable[str]] = None) -
         kept = normalize_url(item)
         if not kept:
             continue
-        if target == kept or target.startswith(kept + "/") or kept.startswith(target + "/"):
+        if target == kept:
             return True
     return False
 

@@ -14,14 +14,14 @@ logger = logging.getLogger("ConsensusGrowth")
 CONSENSUS_ABS_CAP = 0.80
 
 
-def _as_growth(value: Any) -> Optional[float]:
+def _as_growth(value: Any, *, already_decimal: bool = False) -> Optional[float]:
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number:
+    if number != number or number in (float("inf"), float("-inf")):
         return None
-    if abs(number) > 1.5:
+    if not already_decimal and abs(number) > 1.5:
         number /= 100.0
     if number <= -0.50 or number > CONSENSUS_ABS_CAP:
         return None
@@ -62,16 +62,25 @@ def _row_value(frame: Any, names: Tuple[str, ...], column: str) -> Optional[Any]
     return None
 
 
+def _annual_columns(frame: Any) -> Tuple[str, ...]:
+    try:
+        columns = list(frame.columns)
+    except Exception:
+        return ()
+    return tuple(col for col in ("+1y", "0y") if col in columns)
+
+
 def _growth_from_estimate_frame(frame: Any) -> Optional[float]:
     if frame is None:
         return None
     empty = getattr(frame, "empty", None)
     if empty:
         return None
-    column = _column_preference(frame)
-    if not column:
-        return None
-    return _as_growth(_row_value(frame, ("growth",), column))
+    for column in _annual_columns(frame):
+        parsed = _as_growth(_row_value(frame, ("growth",), column), already_decimal=True)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _eps_from_estimate_frame(frame: Any) -> Tuple[Optional[float], Optional[float]]:
@@ -80,12 +89,12 @@ def _eps_from_estimate_frame(frame: Any) -> Tuple[Optional[float], Optional[floa
     empty = getattr(frame, "empty", None)
     if empty:
         return None, None
-    column = _column_preference(frame)
-    if not column:
-        return None, None
-    eps = _as_eps(_row_value(frame, ("avg", "average", "mean"), column))
-    growth = _as_growth(_row_value(frame, ("growth",), column))
-    return eps, growth
+    for column in _annual_columns(frame):
+        eps = _as_eps(_row_value(frame, ("avg", "average", "mean"), column))
+        growth = _as_growth(_row_value(frame, ("growth",), column), already_decimal=True)
+        if eps is not None or growth is not None:
+            return eps, growth
+    return None, None
 
 
 def extract_consensus_growth(
@@ -124,7 +133,7 @@ def extract_consensus_growth(
         logger.exception("Yahoo estimate tables unavailable for %s", clean)
 
     if growth is None:
-        growth = _as_growth((info or {}).get("revenueGrowth"))
+        growth = _as_growth((info or {}).get("revenueGrowth"), already_decimal=True)
         if growth is not None:
             source = "yahoo_info_revenueGrowth_trailing"
 
@@ -139,7 +148,8 @@ def extract_consensus_growth(
         "forward_eps": forward_eps,
         "eps_growth": eps_growth,
     }
-    cache_set("consensus", clean, result)
+    if growth is not None or forward_eps is not None or eps_growth is not None:
+        cache_set("consensus", clean, result)
     return result
 
 
@@ -164,7 +174,7 @@ def blend_high_growth_rate(
                 "was not blended into the DCF."
             ),
         )
-    consensus_growth = min(max(float(consensus_growth), 0.0), CONSENSUS_ABS_CAP)
+    consensus_growth = min(max(float(consensus_growth), -0.50), CONSENSUS_ABS_CAP)
     blended = 0.5 * historical + 0.5 * consensus_growth
     applied = min(max(blended, low), high)
     rationale = (

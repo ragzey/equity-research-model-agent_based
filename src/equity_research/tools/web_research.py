@@ -117,9 +117,22 @@ def _finnhub_key() -> str:
     return os.getenv("FINNHUB_API_KEY", "").strip()
 
 
+_SHARED_IR_SUFFIXES = frozenset(
+    {
+        "gcs-web.com",
+        "q4inc.com",
+        "q4web.com",
+        "notified.com",
+        "investis.com",
+    }
+)
+
+
 def registrable_host(host: str) -> str:
     parts = [part for part in str(host or "").lower().split(".") if part]
-    if len(parts) >= 3 and parts[-2] in {"co", "com", "gov", "ac", "net", "org"}:
+    if len(parts) >= 2 and ".".join(parts[-2:]) in _SHARED_IR_SUFFIXES:
+        return ".".join(parts)
+    if len(parts) >= 3 and parts[-2] in {"co", "com", "gov", "ac", "net", "org", "plc", "ltd"}:
         return ".".join(parts[-3:])
     if len(parts) >= 2:
         return ".".join(parts[-2:])
@@ -450,6 +463,10 @@ def fetch_page_text(
             timeout=PAGE_TIMEOUT,
         )
         response.raise_for_status()
+        final_url = str(getattr(response, "url", "") or url)
+        final_ok, _ = classify_host(final_url, extra_first_party)
+        if not final_ok:
+            return ""
         ctype = str(response.headers.get("Content-Type") or "").lower()
         if "html" not in ctype and "text" not in ctype and ctype:
             return ""
@@ -552,10 +569,12 @@ def fetch_web_research(
             str(year or date.today().year),
             str(industry or ""),
             str(sector or ""),
+            str(company_name or ""),
+            str(website or ""),
         ]
     )
     cached = cache_get("web_research", cache_key, TTL_WEB)
-    if isinstance(cached, list):
+    if isinstance(cached, list) and cached:
         return cached
 
     extra = first_party_hosts(website)
@@ -575,6 +594,7 @@ def fetch_web_research(
     docs = _dedupe(_enrich_short_excerpts(collected, extra_first_party=extra))
     # Drop rows that still have almost no body after fetch.
     docs = [doc for doc in docs if len(str(doc.get("excerpt") or "")) >= 40]
-    cache_set("web_research", cache_key, docs)
+    if docs:
+        cache_set("web_research", cache_key, docs)
     logger.info("Stored %d allowlisted web research document(s) for %s.", len(docs), symbol)
     return docs

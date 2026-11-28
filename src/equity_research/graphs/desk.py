@@ -108,11 +108,14 @@ def apply_override_decisions(
             if key not in baseline:
                 continue
             applied[key] = revert_value(key, baseline)
-            prior = rationales.get(key, "")
-            rationales[key] = (
-                f"REJECTED by assumption reviewer; reverted to baseline. {reason} "
-                f"Candidate rationale was: {prior}"
-            ).strip()
+            prior = str(rationales.get(key, "") or "")
+            if prior.startswith("REJECTED by "):
+                rationales[key] = prior
+            else:
+                rationales[key] = (
+                    f"REJECTED by assumption reviewer; reverted to baseline. {reason} "
+                    f"Candidate rationale was: {prior}"
+                ).strip()
             audit.append(
                 {
                     "key": key,

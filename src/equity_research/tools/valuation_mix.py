@@ -167,7 +167,9 @@ def mix_metrics(state: Dict[str, Any]) -> Dict[str, Any]:
         "category_growth": _view(industry.get("category_growth")),
         "cycle": _view(industry.get("cycle")),
         "demand_inflection": str(
-            (industry.get("demand_inflection") or {}).get("direction") or ""
+            (industry.get("demand_inflection") or {}).get("direction")
+            or (industry.get("demand_inflection") or {}).get("view")
+            or ""
         ).strip().lower(),
         "scale_view": _view(growth_path.get("scale_view")),
     }

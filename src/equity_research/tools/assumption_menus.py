@@ -281,7 +281,7 @@ def stable_sales_to_capital_for_label(
     if label == "heavy":
         return clip_sales_to_capital(stc * 1.10, stc)
     if label == "light":
-        return clip_sales_to_capital(stc * 1.05, stc)
+        return clip_sales_to_capital(max(stable, stc * 1.05), stc)
     return stable
 
 
@@ -305,28 +305,32 @@ def _target_margin_and_cap(state: Dict[str, Any]) -> Tuple[float, float, Dict[st
         raise ValueError("Income statement is required before assumption review.")
 
     peer_matrix = state.get("peer_comparison_matrix")
+    ticker = str(state.get("ticker") or "").strip().upper()
     market_cap = None
-    if peer_matrix:
-        target = peer_matrix.get("target")
-        target_metrics = (peer_matrix.get("metrics") or {}).get(target, {})
-        market_cap = target_metrics.get("market_cap")
+    if isinstance(peer_matrix, dict):
+        target = peer_matrix.get("target") or ticker
+        target_metrics = (peer_matrix.get("metrics") or {}).get(target) or {}
+        if isinstance(target_metrics, dict):
+            market_cap = target_metrics.get("market_cap")
 
     if market_cap is None:
-        ticker = str(state.get("ticker") or "").strip().upper()
-        market_cap = (
-            (state.get("peer_metadata") or {}).get(ticker, {}).get("market_cap")
-        )
+        meta_entry = (state.get("peer_metadata") or {}).get(ticker) or {}
+        if isinstance(meta_entry, dict):
+            market_cap = meta_entry.get("market_cap")
+    if market_cap is None:
+        market = state.get("market_info") or {}
+        market_cap = market.get("marketCap")
+        if market_cap is None:
+            price = market.get("currentPrice") or market.get("regularMarketPrice")
+            shares = market.get("sharesOutstanding")
+            if price and shares and float(price) > 0 and float(shares) > 0:
+                market_cap = float(price) * float(shares)
     if market_cap is None:
         raise ValueError(
             "Market cap is required for baseline assumptions; run Aggregator with peer metadata."
         )
 
-    info = dict(
-        (state.get("peer_metadata") or {}).get(
-            str(state.get("ticker") or "").strip().upper(), {}
-        )
-        or {}
-    )
+    info = dict((state.get("peer_metadata") or {}).get(ticker) or {})
     if not info.get("sector"):
         market = state.get("market_info") or {}
         info = {**market, **info}

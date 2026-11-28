@@ -45,9 +45,9 @@ def _as_margin(value: Any) -> Optional[float]:
         margin = float(value)
     except (TypeError, ValueError):
         return None
-    if margin != margin:
+    if margin != margin or margin in (float("inf"), float("-inf")):
         return None
-    return margin / 100.0 if abs(margin) > 1 else margin
+    return margin / 100.0
 
 
 def _peer_margins(
@@ -81,6 +81,8 @@ def analyze_competitive_moat(
     """
     target = float(target_margin)
     default = float(default_terminal_margin)
+    if target != target or target in (float("inf"), float("-inf")):
+        return default, "Target operating margin unavailable; retained classifier terminal margin."
     peer_margins = _peer_margins(peer_comparison_matrix)
     if not peer_margins:
         return default, "No valid peer margins; retained classifier terminal margin."

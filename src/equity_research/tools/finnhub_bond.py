@@ -58,14 +58,18 @@ def _years_to_maturity(maturity_date_str: Optional[str]) -> Optional[float]:
     except ValueError:
         logger.warning("Could not parse maturity date: %s", maturity_date_str)
         return None
-    return max((maturity - date.today()).days / 365.25, 0.0)
+    days = (maturity - date.today()).days
+    if days <= 0:
+        return None
+    return days / 365.25
 
 
-def _latest_trace_yield(isin: str) -> Optional[float]:
+def _latest_trace_yield(isin: str) -> tuple[Optional[float], bool]:
     """
     Pull the most recent TRACE yield for an ISIN from Finnhub bond_tick.
-    Response field `y` is a list of yields (percent); we convert to decimal.
+    Returns (decimal_yield, had_transient_error).
     """
+    had_error = False
     for trade_date in _recent_trace_dates():
         try:
             payload = _finnhub_get(
@@ -78,12 +82,24 @@ def _latest_trace_yield(isin: str) -> Optional[float]:
                     "exchange": "trace",
                 },
             )
-        except requests.HTTPError as exc:
+        except requests.RequestException as exc:
+            had_error = True
             logger.warning("TRACE tick request failed for %s on %s: %s", isin, trade_date, exc)
             continue
 
+        if not isinstance(payload, dict):
+            continue
         yields = payload.get("y") or []
-        numeric = [float(y) for y in yields if y is not None]
+        numeric = []
+        for y in yields:
+            if y is None:
+                continue
+            try:
+                val = float(y)
+                if val == val and 0.0 < val < 100.0:
+                    numeric.append(val)
+            except (TypeError, ValueError):
+                continue
         if not numeric:
             continue
 
@@ -96,10 +112,10 @@ def _latest_trace_yield(isin: str) -> Optional[float]:
             latest_yield_pct,
             len(numeric),
         )
-        return latest_yield_pct / 100.0
+        return latest_yield_pct / 100.0, False
 
     logger.warning("No TRACE yield found for ISIN %s in lookback window.", isin)
-    return None
+    return None, had_error
 
 
 def _bond_profile(isin: str) -> Dict[str, Any]:
@@ -142,8 +158,10 @@ def get_outstanding_bonds_for_ticker(target_bonds: List[str]) -> Optional[List[D
 
         try:
             profile = _bond_profile(isin)
+            if not isinstance(profile, dict):
+                continue
             maturity_years = _years_to_maturity(profile.get("maturityDate"))
-            ytm = _latest_trace_yield(isin)
+            ytm, tick_had_error = _latest_trace_yield(isin)
 
             if maturity_years is None or ytm is None:
                 logger.warning(
@@ -152,7 +170,8 @@ def get_outstanding_bonds_for_ticker(target_bonds: List[str]) -> Optional[List[D
                     maturity_years,
                     ytm,
                 )
-                cache_set("trace_quote", isin, {"skip": True})
+                if not tick_had_error:
+                    cache_set("trace_quote", isin, {"skip": True})
                 continue
 
             quote = {
@@ -162,7 +181,7 @@ def get_outstanding_bonds_for_ticker(target_bonds: List[str]) -> Optional[List[D
             }
             cache_set("trace_quote", isin, {"quote": quote})
             quotes.append(quote)
-        except (requests.HTTPError, KeyError, TypeError, ValueError) as exc:
+        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
             logger.warning("Failed to resolve bond data for ISIN %s: %s", isin, exc)
 
     if not quotes:

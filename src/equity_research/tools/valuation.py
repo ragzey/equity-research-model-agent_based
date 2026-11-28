@@ -83,6 +83,8 @@ def project_3stage_fcff(
     stable_margin = _require_finite("terminal_margin", terminal_margin)
     tax_rate = _require_finite("marginal_tax_rate", marginal_tax_rate)
 
+    high_growth_years = int(high_growth_years)
+    transition_years = int(transition_years)
     if revenue <= 0:
         raise ValueError("Base revenue must be positive.")
     if initial_stc <= 0 or stable_stc <= 0:
@@ -180,6 +182,11 @@ def perform_3stage_dcf_valuation(
     shares = _require_finite("shares_outstanding", shares_outstanding)
     debt = _require_finite("total_debt", total_debt)
     cash = _require_finite("cash_and_equivalents", cash_and_equivalents)
+    stable_margin = _require_finite("terminal_margin", terminal_margin)
+    stable_stc = _require_finite("stable_sales_to_capital", stable_sales_to_capital)
+    tax_rate = _require_finite("marginal_tax_rate", marginal_tax_rate)
+    high_growth_years = int(high_growth_years)
+    transition_years = int(transition_years)
 
     if initial_wacc <= -1 or mature_wacc <= -1:
         raise ValueError("WACC must exceed -100%.")
@@ -225,11 +232,11 @@ def perform_3stage_dcf_valuation(
 
     final_revenue = projections[-1]["revenue"]
     terminal_revenue = final_revenue * (1 + terminal_growth)
-    terminal_ebit = terminal_revenue * terminal_margin
-    terminal_nopat = terminal_ebit * (1 - marginal_tax_rate)
+    terminal_ebit = terminal_revenue * stable_margin
+    terminal_nopat = terminal_ebit * (1 - tax_rate)
     terminal_reinvestment = (
         terminal_revenue - final_revenue
-    ) / stable_sales_to_capital
+    ) / stable_stc
     terminal_fcff = terminal_nopat - terminal_reinvestment
 
     terminal_value = terminal_fcff / (mature_wacc - terminal_growth)
@@ -238,7 +245,7 @@ def perform_3stage_dcf_valuation(
     equity_value = enterprise_value + cash - debt
     intrinsic_value_per_share = equity_value / shares
     implied_incremental_roc = (
-        terminal_margin * (1 - marginal_tax_rate) * stable_sales_to_capital
+        stable_margin * (1 - tax_rate) * stable_stc
     )
 
     return {
@@ -251,7 +258,7 @@ def perform_3stage_dcf_valuation(
         "terminal_value": terminal_value,
         "pv_of_terminal_value": pv_of_terminal_value,
         "terminal_value_share_of_enterprise_value": (
-            pv_of_terminal_value / enterprise_value if enterprise_value else None
+            pv_of_terminal_value / enterprise_value if enterprise_value > 0 else None
         ),
         "enterprise_value": enterprise_value,
         "equity_value": equity_value,
