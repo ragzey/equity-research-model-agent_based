@@ -126,7 +126,10 @@ def _classifier_stc(state: EquityResearchState) -> Optional[float]:
         return None
     try:
         baseline = classify_firm_and_adjust_assumptions(
-            float(market_cap), income, info
+            float(market_cap),
+            income,
+            info,
+            ttm_financials=state.get("ttm_financials"),
         )
     except (TypeError, ValueError):
         return None

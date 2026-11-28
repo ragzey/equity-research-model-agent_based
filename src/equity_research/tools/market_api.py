@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Tuple
 import yfinance as ticker_engine
 
 from .cache import TTL_STATEMENTS, cache_get, cache_set
+from .ttm import build_ttm_snapshot
 
 logger = logging.getLogger("MarketApiTool")
 
@@ -17,11 +18,19 @@ _INCOME_ATTRS = (
     "quarterly_financials",
     "quarterly_income_stmt",
 )
+_QUARTERLY_INCOME_ATTRS = (
+    "quarterly_financials",
+    "quarterly_income_stmt",
+)
 _BALANCE_ATTRS = (
     "balance_sheet",
     "balancesheet",
     "yearly_balance_sheet",
     "quarterly_balance_sheet",
+)
+_QUARTERLY_BALANCE_ATTRS = (
+    "quarterly_balance_sheet",
+    "quarterly_balancesheet",
 )
 _CASH_ATTRS = (
     "cash_flow",
@@ -148,6 +157,8 @@ def _yahoo_statements(company: Any) -> Dict[str, Any]:
     income = _frame_to_dict(_first_frame(company, _INCOME_ATTRS))
     balance = _frame_to_dict(_first_frame(company, _BALANCE_ATTRS))
     cash = _frame_to_dict(_first_frame(company, _CASH_ATTRS))
+    q_income = _frame_to_dict(_first_frame(company, _QUARTERLY_INCOME_ATTRS))
+    q_balance = _frame_to_dict(_first_frame(company, _QUARTERLY_BALANCE_ATTRS))
     payload: Dict[str, Any] = {"statement_source": "yahoo"}
     if income:
         payload["income_statement"] = income
@@ -155,6 +166,13 @@ def _yahoo_statements(company: Any) -> Dict[str, Any]:
         payload["balance_sheet"] = balance
     if cash:
         payload["cash_flow_statement"] = cash
+    if q_income:
+        payload["_quarterly_income"] = q_income
+    if q_balance:
+        payload["_quarterly_balance"] = q_balance
+    payload["ttm_financials"] = build_ttm_snapshot(
+        income, balance, q_income, q_balance
+    )
     return payload
 
 
@@ -177,7 +195,11 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
     clean_ticker = ticker.strip().upper()
     listed = resolve_listed_symbol(clean_ticker) or clean_ticker
     cached = cache_get("yahoo_statements", listed, TTL_STATEMENTS)
-    if isinstance(cached, dict) and cached.get("income_statement"):
+    if (
+        isinstance(cached, dict)
+        and cached.get("income_statement")
+        and "ttm_financials" in cached
+    ):
         logger.info(
             "Using cached financial statements for %s (%s)",
             listed,
@@ -199,7 +221,11 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
     financial_data: Optional[Dict[str, Any]] = None
     if _has_core_statements(yahoo_payload) and yahoo_payload.get("cash_flow_statement"):
         financial_data = {
-            **yahoo_payload,
+            "income_statement": yahoo_payload["income_statement"],
+            "balance_sheet": yahoo_payload["balance_sheet"],
+            "cash_flow_statement": yahoo_payload["cash_flow_statement"],
+            "ttm_financials": yahoo_payload.get("ttm_financials"),
+            "statement_source": yahoo_payload.get("statement_source", "yahoo"),
             "info": info,
             "resolved_ticker": listed,
         }
@@ -215,10 +241,17 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
             )
         sec_payload = fetch_companyfacts_statements(listed)
         if _has_core_statements(sec_payload):
+            sec_ttm = build_ttm_snapshot(
+                sec_payload["income_statement"],
+                sec_payload["balance_sheet"],
+                yahoo_payload.get("_quarterly_income"),
+                yahoo_payload.get("_quarterly_balance"),
+            )
             financial_data = {
                 "income_statement": sec_payload["income_statement"],
                 "balance_sheet": sec_payload["balance_sheet"],
                 "cash_flow_statement": sec_payload.get("cash_flow_statement") or {},
+                "ttm_financials": sec_ttm,
                 "info": info,
                 "resolved_ticker": listed,
                 "statement_source": "sec_companyfacts",
@@ -229,6 +262,7 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
                 "income_statement": yahoo_payload["income_statement"],
                 "balance_sheet": yahoo_payload["balance_sheet"],
                 "cash_flow_statement": yahoo_payload.get("cash_flow_statement") or {},
+                "ttm_financials": yahoo_payload.get("ttm_financials"),
                 "info": info,
                 "resolved_ticker": listed,
                 "statement_source": "yahoo_partial",

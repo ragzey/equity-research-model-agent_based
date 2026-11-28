@@ -45,7 +45,7 @@ Aggregator (Yahoo statements + SEC 10-K/companyfacts + peers + bonds + allowlist
 ```
 
 ### 2. Data Layer
-- **Financial Statements (`market_api.py`, `sec_facts.py`):** Pulled via `yfinance` and cached locally in SQLite (`tools/cache.py`, default 12-hour TTL). If Yahoo statements are incomplete, SEC XBRL `companyfacts` fill in the ledger.
+- **Financial Statements (`market_api.py`, `ttm.py`, `sec_facts.py`):** Pulled via `yfinance` and cached locally in SQLite (`tools/cache.py`, default 12-hour TTL). When four complete consecutive quarters end strictly after the latest 10-K, Python sums them into a **Trailing Twelve Months (TTM)** Year-0 operating baseline and uses the single latest quarterly balance sheet for Debt & Cash (while keeping multi-year CAGR and working-capital deltas strictly on annual statements). If Yahoo statements are incomplete, SEC XBRL `companyfacts` fill in the ledger.
 - **SEC Filings (`sec_api.py`):** Fetches the latest 10-K (Item 1 Business, Item 1A Risk Factors, Item 7 MD&A, and Item 8 for bond-identifier harvesting), cached for 7 days. Company names automatically map to listed tickers.
 - **Web Research (`web_research.py`):** Python fetches allowlisted investor-relations and high-quality financial news pages (via Tavily if configured, plus Yahoo/Finnhub news). The LLM never browses the web directly.
 
@@ -86,7 +86,7 @@ Corporate bonds trade over-the-counter, so the pipeline uses a hybrid cost-of-de
 ├── data/damodaran_spreads.json  # Dated synthetic credit rating spread table
 ├── gui_templates/ & gui_static/ # Local dashboard frontend
 ├── outputs/reports/             # Generated Markdown, PDF, and GUI JSON files (gitignored)
-├── tests/                       # Unit test suite (225 tests)
+├── tests/                       # Unit test suite (235 tests)
 └── src/equity_research/
     ├── agents/                  # LangGraph nodes (Aggregator, research agents, Quant, Writer, Auditors)
     ├── graphs/                  # Shared state ledger, desk handoffs, and compiled StateGraph
@@ -156,7 +156,8 @@ $env:PYTHONPATH = "$PWD\src"
 
 For full file-by-file details, see [`BUG_FIXES.md`](BUG_FIXES.md). Historical build logs are kept in [`FINAL_MODEL.md`](FINAL_MODEL.md), [`PROJECT_LOG.md`](PROJECT_LOG.md), [`WORK_LOG.md`](WORK_LOG.md), and [`IMPLEMENTATION_LOG.md`](IMPLEMENTATION_LOG.md).
 
-### Recent Fixes & Updates (225 Tests Passing)
+### Recent Fixes & Updates (235 Tests Passing)
+- **Trailing Twelve Months (TTM) Year-0 baseline (`ttm.py`, `market_api.py`, `firm_classifier.py`, `quant.py`):** When Yahoo provides four complete, consecutive quarters newer than the latest annual 10-K, DCF Year-0 flows (`Revenue`, `EBIT`, `Net Income`, `Interest`, `EPS`), operating margin, and `P/S` now use TTM and Net Debt uses the single latest quarter snapshot, while multi-year CAGR and `operating_cycle.py` stay on clean annual history. Grounded in Damodaran (*Investment Valuation* / *The Dark Side of Valuation*), CFA Institute (*Equity Asset Valuation*, 4th ed.), and Rosenbaum & Pearl (*Investment Banking*, 3rd ed.) — full citations in [`BUG_FIXES.md`](BUG_FIXES.md).
 - **Economy-linked Terminal WACC (`quant.py`, `report_pack.py`, `writer.py`):** Replaced the hardcoded `8.0%` terminal WACC cap (`TERMINAL_WACC_TARGET`) with a mature-beta fade (pulling beta halfway toward `1.0`, clamped to `0.80–1.20`), fading temporary size/company-specific premia, and recalculating terminal WACC from live `^TNX`, ERP, and after-tax Cost of Debt (floored at `g + 200 bp`). Grounded in Aswath Damodaran (*Investment Valuation*, Ch. 12, NYU Stern: [pages.stern.nyu.edu/~adamodar/](https://pages.stern.nyu.edu/~adamodar/)), Blume (*Journal of Finance*, 1975), and McKinsey (*Valuation*, 7th ed.) — full citations in [`BUG_FIXES.md`](BUG_FIXES.md).
 - **Scale-up stretch growth bug (`quant.py`):** Fixed a silent clamp that chopped approved `Scale-up High-Growth` (`still_ramping`) 80% stretch growth rates back down to the 50% base cap.
 - **Removed ignored AI calls (`operations.py`, `growth_path.py`):** Both nodes previously made paid LLM calls whose structured labels were unconditionally overwritten by Python. They now run purely in Python, saving 1–2 API calls per run with identical valuation math.

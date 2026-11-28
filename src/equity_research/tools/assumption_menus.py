@@ -330,10 +330,13 @@ def _target_margin_and_cap(state: Dict[str, Any]) -> Tuple[float, float, Dict[st
     if not info.get("sector"):
         market = state.get("market_info") or {}
         info = {**market, **info}
+    ttm = state.get("ttm_financials")
     baseline = classify_firm_and_adjust_assumptions(
-        float(market_cap), income_statement, info
+        float(market_cap), income_statement, info, ttm_financials=ttm
     )
-    base_revenue, base_ebit = extract_operating_baseline(income_statement)
+    base_revenue, base_ebit = extract_operating_baseline(
+        income_statement, ttm_financials=ttm
+    )
     statement_margin = base_ebit / base_revenue
     # Moat overlay must use the same EBIT/revenue as the DCF P&L, not Yahoo
     # trailing operatingMargins, which can disagree with the annual statements.

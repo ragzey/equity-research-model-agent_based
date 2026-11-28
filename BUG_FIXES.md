@@ -1,7 +1,31 @@
 # Bug Fixes & Model Updates Log
 
-**Last Updated:** 2026-11-27  
-**Tests:** 225 unit tests passing (`python -m unittest discover -s tests -q`)
+**Last Updated:** 2026-11-28  
+**Tests:** 235 unit tests passing (`python -m unittest discover -s tests -q`)
+
+---
+
+## Update 3 — Trailing Twelve Months (TTM) Operating Baseline & Latest-Quarter Balance Sheet
+
+### What Was Wrong
+- Previously, `market_api.py` and `firm_classifier.py` started every DCF forecast from the company's **latest full fiscal year (10-K)**, even when 1–3 newer quarterly filings had already been reported.
+- Meanwhile, share price, market cap, and peer EV/EBITDA multiples reflected **today's** market—creating up to an 11-month timing mismatch between Year-0 cash flows/net debt and the live share price.
+
+### What Changed
+- **New module `src/equity_research/tools/ttm.py`:** Pure-Python TTM builder and validator:
+  - Sums the **4 newest consecutive quarters** (spaced 60–125 days apart) into a TTM operating anchor (`revenue`, `ebit`, `net_income`, `interest_expense`, `reported_eps`) strictly when the newest quarter ends more than 30 days after the latest annual 10-K.
+  - Takes the **single most recent quarterly balance sheet** (never summed!) for `Total Debt` and `Cash & Cash Equivalents` when newer than the annual balance sheet.
+  - Falls back cleanly to audited annual statements whenever 4 complete newer quarters are unavailable (e.g., right after a 10-K filing or on SEC-only runs).
+- **Pipeline & Quant wiring (`market_api.py`, `state.py`, `defaults.py`, `aggregator.py`, `firm_classifier.py`, `assumption_menus.py`, `growth_path.py`, `valuation_mix.py`, `quant.py`):**
+  - Stores validated `ttm_financials` separately on the shared ledger so **multi-year Revenue CAGR** and **Operating Cycle (`operating_cycle.py`)** remain strictly on clean annual statements without partial-period distortion.
+  - Applies TTM to DCF Year-0 flows, operating margin, Price-to-Sales, interest coverage, and latest quarterly Debt/Cash for WACC and the Enterprise-to-Equity bridge.
+- **Disclosures (`report_pack.py`, `writer.py`):** Added an explicit `Operating baseline` row in the Assumption Register, updated the Operating Forecast table's `Last reported` period label to `TTM (ending YYYY-MM-DD)` vs. annual, and added `Balance sheet basis (debt & cash)` to Appendix A.
+- **Tests (`tests/test_ttm.py`):** Added 10 unit tests verifying 4-quarter summation, partial/stale/gapped fallbacks, single-quarter balance snapshots with field-by-field annual fallback, preserved annual CAGR, Quant wiring, and report-pack disclosures.
+
+### Academic & Practitioner References
+1. **Aswath Damodaran (NYU Stern), *Investment Valuation: Tools and Techniques for Determining the Value of Any Asset*, 3rd ed. (Wiley, 2012) & *The Dark Side of Valuation*, 3rd ed. (Pearson, 2018):** Recommends updating base-year revenues, operating income, and debt from the latest 10-K to **Trailing Twelve Months (TTM)** whenever newer interim 10-Q filings exist so valuation inputs reflect current operating run-rates.
+2. **CFA Institute, *Equity Asset Valuation*, 4th ed. (Wiley, 2020):** Recommends trailing-twelve-month (LTM/TTM) operating baselines and most-recent interim balance-sheet debt/cash so the Enterprise-to-Equity value bridge aligns with live market capitalization.
+3. **Joshua Rosenbaum & Joshua Pearl, *Investment Banking: Valuation, LBOs, M&A, and IPOs*, 3rd ed. (Wiley, 2020):** Standard Wall Street LTM (Last Twelve Months) convention for aligning DCF Year-0 anchors and peer trading multiples (`EV/EBITDA`) to the same trailing 12-month window.
 
 ---
 
@@ -91,7 +115,7 @@
 
 ## Deferred for Future Discussion (Judgmental Valuation Changes)
 The following items remain deferred for separate design review:
-- Trailing Twelve Months (TTM) vs. latest annual 10-K base year
 - Stock-based compensation (SBC) / share dilution and buybacks
 - R&D / intangible reinvestment adjustments
 - Streamlining overlapping AI research calls and relaxing exact-substring quote checks
+- International / non-US tax rates and country risk premiums

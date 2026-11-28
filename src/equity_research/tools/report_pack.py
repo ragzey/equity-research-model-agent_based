@@ -334,8 +334,30 @@ def _assumption_rows(
                 ),
             }
         )
+    base_period_label = str(applied.get("base_period") or "").strip()
+    base_period_basis = str(applied.get("base_period_basis") or "annual").strip().lower()
+    bs_basis = str(inputs.get("balance_sheet_basis") or "Annual balance sheet").strip()
     rows.extend(
         [
+        {
+            "item": "Operating baseline",
+            "value": base_period_label or ("TTM" if base_period_basis == "ttm" else "Annual"),
+            "justification": (
+                "Year-0 revenue, EBIT, net income, and interest sum the four newest "
+                f"consecutive quarters; net debt uses {bs_basis}. Multi-year revenue "
+                "CAGR and working-capital deltas stay on clean annual statements."
+                if base_period_basis == "ttm"
+                else (
+                    "Year-0 operating baseline uses the latest audited annual fiscal "
+                    f"period (no four newer consecutive quarters available); net debt uses {bs_basis}."
+                )
+            ),
+            "source": (
+                "Yahoo quarterly TTM / latest quarter"
+                if base_period_basis == "ttm"
+                else "Annual financial statements"
+            ),
+        },
         {
             "item": "High-growth rate",
             "value": _fmt_pct(applied.get("high_growth_rate")),

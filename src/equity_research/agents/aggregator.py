@@ -46,6 +46,7 @@ def aggregator_node(state: EquityResearchState) -> Dict[str, Any]:
         updates["income_statement"] = financials["income_statement"]
         updates["balance_sheet"] = financials["balance_sheet"]
         updates["cash_flow_statement"] = financials["cash_flow_statement"]
+        updates["ttm_financials"] = financials.get("ttm_financials")
         updates["market_info"] = info or None
         updates["event_calendar"] = extract_market_events(info) or None
         logger.info("Saved income, balance, and cash-flow statements to ledger.")

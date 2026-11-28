@@ -118,15 +118,39 @@ def _first_number(row: Dict[str, Any], labels: Sequence[str]) -> Optional[float]
     return None
 
 
-def extract_debt_and_cash(balance_sheet: Dict[Any, Any]) -> tuple[float, float, bool]:
-    """Extract latest total debt and cash from either supported statement shape."""
-    row = _latest_balance_row(balance_sheet)
+def _extract_debt_from_row(row: Dict[str, Any]) -> Optional[float]:
     total_debt = _first_number(row, DEBT_LABELS)
+    if total_debt is not None:
+        return total_debt
+    current = _first_number(row, CURRENT_DEBT_LABELS)
+    long_term = _first_number(row, LONG_DEBT_LABELS)
+    if current is None and long_term is None:
+        return None
+    return (current or 0.0) + (long_term or 0.0)
+
+
+def extract_debt_and_cash(
+    balance_sheet: Dict[Any, Any],
+    *,
+    ttm_balance: Optional[Dict[str, Any]] = None,
+) -> tuple[float, float, bool]:
+    """Extract latest total debt and cash (preferring a newer quarterly snapshot,
+    with field-by-field fallback to annual so a partial quarter never zeros out debt/cash)."""
+    annual_row = _latest_balance_row(balance_sheet)
+    q_row = (
+        ttm_balance.get("row")
+        if isinstance(ttm_balance, dict) and isinstance(ttm_balance.get("row"), dict)
+        else None
+    )
+    total_debt = _extract_debt_from_row(q_row) if q_row is not None else None
     if total_debt is None:
-        current = _first_number(row, CURRENT_DEBT_LABELS) or 0.0
-        long_term = _first_number(row, LONG_DEBT_LABELS) or 0.0
-        total_debt = current + long_term
-    cash = _first_number(row, CASH_LABELS)
+        total_debt = _extract_debt_from_row(annual_row)
+    if total_debt is None:
+        total_debt = 0.0
+
+    cash = _first_number(q_row, CASH_LABELS) if q_row is not None else None
+    if cash is None:
+        cash = _first_number(annual_row, CASH_LABELS)
     cash_missing = cash is None
     if cash_missing:
         cash = 0.0
@@ -205,9 +229,10 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
     beta_value = float(beta)
     market_cap = share_price * shares
 
+    ttm_financials = state.get("ttm_financials")
     risk_free_rate = fetch_ten_year_treasury_yield()
     assumptions = classify_firm_and_adjust_assumptions(
-        market_cap, income_statement, info
+        market_cap, income_statement, info, ttm_financials=ttm_financials
     )
     if not assumptions["fcff_supported"]:
         raise ValueError(
@@ -273,21 +298,35 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         stable_fallback,
     )
 
-    anchor = extract_operating_pnl_anchor(income_statement)
+    anchor = extract_operating_pnl_anchor(
+        income_statement, ttm_financials=ttm_financials
+    )
     base_revenue = float(anchor["revenue"])
     base_ebit = float(anchor["ebit"])
     base_net_income = anchor.get("net_income")
     reported_eps = anchor.get("reported_eps")
     if reported_eps is not None:
         base_eps = reported_eps
-        base_eps_basis = "statement"
+        base_eps_basis = "ttm_statement" if anchor.get("basis") == "ttm" else "statement"
     elif base_net_income is not None:
         base_eps = base_net_income / shares
         base_eps_basis = "ni_per_share"
     else:
         base_eps = None
         base_eps_basis = None
-    total_debt, cash, cash_missing = extract_debt_and_cash(balance_sheet)
+    ttm_balance = (
+        ttm_financials.get("balance_snapshot")
+        if isinstance(ttm_financials, dict)
+        else None
+    )
+    balance_sheet_basis = (
+        f"Latest quarter ({ttm_balance['as_of']})"
+        if isinstance(ttm_balance, dict) and ttm_balance.get("as_of")
+        else "Annual balance sheet"
+    )
+    total_debt, cash, cash_missing = extract_debt_and_cash(
+        balance_sheet, ttm_balance=ttm_balance
+    )
     ebit_icr, interest_icr = extract_ebit_and_interest(income_statement)
     interest_expense = (
         anchor.get("interest_expense")
@@ -374,6 +413,7 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
                 "total_debt": total_debt,
                 "cash_and_equivalents": cash,
                 "cash_field_missing": cash_missing,
+                "balance_sheet_basis": balance_sheet_basis,
                 "indicated_dividend": info.get("dividendRate")
                 or info.get("trailingAnnualDividendRate"),
                 "fifty_two_week_low": info.get("fiftyTwoWeekLow"),
@@ -391,6 +431,7 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
                 "base_eps": base_eps,
                 "base_eps_basis": base_eps_basis,
                 "base_period": anchor.get("period_label"),
+                "base_period_basis": anchor.get("basis", "annual"),
                 "interest_expense": float(interest_expense or 0.0),
                 "high_growth_years": high_growth_years,
                 "transition_years": assumptions["transition_years"],

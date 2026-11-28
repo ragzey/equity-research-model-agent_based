@@ -17,6 +17,7 @@ class EquityResearchState(TypedDict):
     income_statement: Optional[Dict[str, Any]]
     balance_sheet: Optional[Dict[str, Any]]
     cash_flow_statement: Optional[Dict[str, Any]]
+    ttm_financials: Optional[Dict[str, Any]]  # Validated 4Q TTM income anchor + latest-Q balance snapshot
     recent_news: Optional[List[Dict[str, str]]]
     web_research: Optional[List[Dict[str, str]]]  # Allowlisted fetched pages + excerpts
     sec_filing_chunks: Optional[List[str]]  # Raw text extracted from 10-K

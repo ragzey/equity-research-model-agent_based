@@ -675,6 +675,7 @@ def _wacc_appendix(summary: Dict[str, Any], state: EquityResearchState) -> str:
 - After-tax cost of debt: {_fmt_percent(cost_of_debt.get("after_tax_cost_of_debt"))}
 - Equity weight: {_fmt_percent(wacc_block.get("weight_equity"))}
 - Debt weight (book debt proxy): {_fmt_percent(wacc_block.get("weight_debt"))}
+- Balance sheet basis (debt & cash): {inputs.get("balance_sheet_basis", "Annual balance sheet")}
 - WACC: {_fmt_percent(state.get("discount_rate"))}
 - Terminal beta (mature fade, 0.80–1.20): {_fmt_number(terminal_beta)}
 - Terminal cost of equity: {_fmt_percent(terminal_ke)}
@@ -1147,7 +1148,7 @@ The table is Yahoo consensus versus the accepted model. Gaps are the thesis; the
 
 ## Operating forecast
 
-Last-reported revenue, EBIT, net income, and EPS are from the same fiscal period as the DCF baseline when the statements carry them (stage reported). Forecast years are model P&L from the accepted labels: interest is held at last-reported expense, tax is the statutory 21% rate, and EPS is model NI / diluted shares — not GAAP or Street EPS. FCFF is still unlevered (NOPAT − reinvestment) and is the input to WACC.
+Last-reported revenue, EBIT, net income, and EPS come from the DCF Year-0 baseline — Trailing Twelve Months (sum of the four newest quarters) when newer interim quarters exist after the latest 10-K, otherwise the latest annual fiscal period (stage reported). Forecast years are model P&L from the accepted labels: interest is held at last-reported expense, tax is the statutory 21% rate, and EPS is model NI / diluted shares — not GAAP or Street EPS. FCFF is still unlevered (NOPAT − reinvestment) and is the input to WACC.
 
 {_pnl_forecast_table(pack.get("pnl_forecast") or [])}
 

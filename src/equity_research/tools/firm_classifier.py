@@ -134,13 +134,41 @@ def _period_label(period: Any) -> Optional[str]:
     return text[:32] if text else None
 
 
-def extract_operating_pnl_anchor(income_statement: Dict[Any, Any]) -> Dict[str, Any]:
+def extract_operating_pnl_anchor(
+    income_statement: Dict[Any, Any],
+    *,
+    ttm_financials: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
-    One fiscal period for the DCF baseline and the last-reported P&L column.
+    One fiscal period (or validated 4-quarter TTM) for the DCF baseline and
+    the last-reported P&L column.
 
     Revenue and EBIT must both be present. NI, interest, and EPS are taken from
-    that same period when the statements carry them — not from a newer stub year.
+    that same period/TTM window — never mixed across mismatched stub years.
     """
+    ttm_anchor = (
+        ttm_financials.get("income_anchor")
+        if isinstance(ttm_financials, dict)
+        else None
+    )
+    if (
+        isinstance(ttm_anchor, dict)
+        and ttm_anchor.get("revenue") is not None
+        and float(ttm_anchor["revenue"]) > 0
+        and ttm_anchor.get("ebit") is not None
+    ):
+        return {
+            "period": ttm_anchor.get("period"),
+            "period_label": ttm_anchor.get("period_label") or "TTM",
+            "basis": "ttm",
+            "quarters_used": ttm_anchor.get("quarters_used"),
+            "revenue": float(ttm_anchor["revenue"]),
+            "ebit": float(ttm_anchor["ebit"]),
+            "net_income": ttm_anchor.get("net_income"),
+            "interest_expense": ttm_anchor.get("interest_expense"),
+            "reported_eps": ttm_anchor.get("reported_eps"),
+        }
+
     rows = _period_major_rows(income_statement)
     for period in sorted(rows, key=_period_sort_key, reverse=True):
         revenue = _value_for_labels(rows[period], REVENUE_LABELS)
@@ -152,6 +180,7 @@ def extract_operating_pnl_anchor(income_statement: Dict[Any, Any]) -> Dict[str, 
         return {
             "period": period,
             "period_label": _period_label(period),
+            "basis": "annual",
             "revenue": revenue,
             "ebit": ebit,
             "net_income": _value_for_labels(row, NET_INCOME_LABELS),
@@ -163,9 +192,13 @@ def extract_operating_pnl_anchor(income_statement: Dict[Any, Any]) -> Dict[str, 
 
 def extract_operating_baseline(
     income_statement: Dict[Any, Any],
+    *,
+    ttm_financials: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, float]:
     """Return latest positive revenue and corresponding EBIT/operating income."""
-    anchor = extract_operating_pnl_anchor(income_statement)
+    anchor = extract_operating_pnl_anchor(
+        income_statement, ttm_financials=ttm_financials
+    )
     return float(anchor["revenue"]), float(anchor["ebit"])
 
 
@@ -201,17 +234,23 @@ def classify_firm_and_adjust_assumptions(
     market_cap: float,
     income_statement: Dict[Any, Any],
     info: Dict[str, Any],
+    *,
+    ttm_financials: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Apply transparent, configurable lifecycle heuristics.
 
     These are policy defaults, not forecasts or a substitute for analyst judgment.
+    Multi-year revenue CAGR stays on the annual series; Year-0 revenue, margin,
+    and price-to-sales use TTM when four newer quarters are available.
     """
     cap = float(market_cap)
     if cap <= 0:
         raise ValueError("Market capitalization must be positive.")
 
-    base_revenue, base_ebit = extract_operating_baseline(income_statement)
+    base_revenue, base_ebit = extract_operating_baseline(
+        income_statement, ttm_financials=ttm_financials
+    )
     current_margin = base_ebit / base_revenue
     observed_cagr = calculate_revenue_cagr(income_statement)
     revenue_cagr = 0.05 if observed_cagr is None else observed_cagr

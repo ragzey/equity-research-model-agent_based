@@ -117,7 +117,9 @@ def _classify_firm(state: Dict[str, Any]) -> Dict[str, Any]:
     if cap_n is None or cap_n <= 0:
         return {"firm_type": summary.get("firm_type")}
     try:
-        return classify_firm_and_adjust_assumptions(cap_n, income, info)
+        return classify_firm_and_adjust_assumptions(
+            cap_n, income, info, ttm_financials=state.get("ttm_financials")
+        )
     except (TypeError, ValueError):
         return {"firm_type": summary.get("firm_type")}
 

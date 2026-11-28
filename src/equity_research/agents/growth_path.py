@@ -78,7 +78,9 @@ def classify_from_state(state: EquityResearchState) -> Optional[Dict[str, Any]]:
     if cap is None:
         return None
     try:
-        return classify_firm_and_adjust_assumptions(cap, income, info)
+        return classify_firm_and_adjust_assumptions(
+            cap, income, info, ttm_financials=state.get("ttm_financials")
+        )
     except (TypeError, ValueError):
         return None
 
@@ -89,7 +91,9 @@ def growth_path_metrics(state: EquityResearchState) -> Dict[str, Any]:
     income = state.get("income_statement") or {}
     revenue = ebit = None
     try:
-        revenue, ebit = extract_operating_baseline(income)
+        revenue, ebit = extract_operating_baseline(
+            income, ttm_financials=state.get("ttm_financials")
+        )
     except ValueError:
         pass
     observed = ((state.get("operations_packet") or {}).get("metrics") or {}).get(

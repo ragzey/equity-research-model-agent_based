@@ -20,6 +20,7 @@ def initial_state(
         income_statement=None,
         balance_sheet=None,
         cash_flow_statement=None,
+        ttm_financials=None,
         recent_news=None,
         web_research=None,
         sec_filing_chunks=None,
