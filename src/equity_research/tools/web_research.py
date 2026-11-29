@@ -12,12 +12,13 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin
 
 import requests
 from dotenv import load_dotenv
 
 from ..utils.grounding import hostname_of, normalize_url
+from ..utils.llm_client import redact_secrets
 from .cache import TTL_WEB, cache_get, cache_set
 
 load_dotenv()
@@ -26,6 +27,8 @@ logger = logging.getLogger("WebResearchTool")
 
 REQUEST_TIMEOUT = 12
 PAGE_TIMEOUT = 8
+MAX_REDIRECTS = 5
+MAX_PAGE_BYTES = 1_500_000
 MAX_DOCS = 10
 MAX_EXCERPT = 2500
 MAX_QUERIES = 4
@@ -170,11 +173,14 @@ def classify_host(url: str, extra_first_party: Optional[Iterable[str]] = None) -
 
 
 def tavily_include_domains(extra_first_party: Optional[Iterable[str]] = None) -> List[str]:
-    domains = list(HIGH_QUALITY_DOMAINS.keys())
+    domains: List[str] = []
     for host in extra_first_party or []:
         root = registrable_host(hostname_of(host) or str(host).lower())
         if root and root not in domains:
             domains.append(root)
+    for domain in HIGH_QUALITY_DOMAINS.keys():
+        if domain not in domains:
+            domains.append(domain)
     return domains[:40]
 
 
@@ -194,9 +200,9 @@ def _clip_excerpt(text: str, limit: int = MAX_EXCERPT) -> str:
 
 def _usable_url(url: str) -> bool:
     raw = str(url or "").strip()
-    if not raw.lower().startswith("http"):
+    if not raw.lower().startswith(("http://", "https://")):
         return False
-    lowered = raw.lower().split("?", 1)[0]
+    lowered = raw.lower().split("#", 1)[0].split("?", 1)[0]
     return not lowered.endswith(_SKIP_SUFFIXES)
 
 
@@ -448,29 +454,89 @@ def _enrich_short_excerpts(
     return enriched
 
 
+def _header_get(headers: Any, name: str) -> str:
+    if not headers or not hasattr(headers, "items"):
+        return ""
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target:
+            return str(value or "")
+    return ""
+
+
+def _read_bounded_text(response: Any, limit: int = MAX_PAGE_BYTES) -> str:
+    iter_content = getattr(response, "iter_content", None)
+    if callable(iter_content):
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in iter_content(chunk_size=16_384):
+            if not chunk:
+                continue
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            remaining = limit - total
+            if remaining <= 0:
+                break
+            chunks.append(chunk[:remaining])
+            total += min(len(chunk), remaining)
+            if total >= limit:
+                break
+        if chunks:
+            raw = b"".join(chunks)
+            raw_encoding = getattr(response, "encoding", None)
+            encoding = (
+                raw_encoding.strip()
+                if isinstance(raw_encoding, str) and raw_encoding.strip()
+                else "utf-8"
+            )
+            try:
+                return raw.decode(encoding, "replace")
+            except LookupError:
+                return raw.decode("utf-8", "replace")
+    return str(getattr(response, "text", "") or "")[:limit]
+
+
 def fetch_page_text(
     url: str,
     *,
     extra_first_party: Optional[Iterable[str]] = None,
 ) -> str:
-    allowed, _tier = classify_host(url, extra_first_party)
-    if not allowed or not _usable_url(url):
+    current = str(url or "").strip()
+    allowed, _tier = classify_host(current, extra_first_party)
+    if not allowed or not _usable_url(current):
         return ""
+    headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"}
     try:
-        response = requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-            timeout=PAGE_TIMEOUT,
-        )
-        response.raise_for_status()
-        final_url = str(getattr(response, "url", "") or url)
-        final_ok, _ = classify_host(final_url, extra_first_party)
-        if not final_ok:
-            return ""
-        ctype = str(response.headers.get("Content-Type") or "").lower()
-        if "html" not in ctype and "text" not in ctype and ctype:
-            return ""
-        return html_to_text(response.text)
+        for _hop in range(MAX_REDIRECTS + 1):
+            with requests.get(
+                current,
+                headers=headers,
+                timeout=PAGE_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+            ) as response:
+                status = getattr(response, "status_code", 200)
+                if status in {301, 302, 303, 307, 308}:
+                    location = _header_get(getattr(response, "headers", None), "Location").strip()
+                    if not location:
+                        return ""
+                    next_url = urljoin(current, location)
+                    next_ok, _ = classify_host(next_url, extra_first_party)
+                    if not next_ok or not _usable_url(next_url):
+                        logger.info("Blocked off-allowlist redirect from %s", current)
+                        return ""
+                    current = next_url
+                    continue
+                response.raise_for_status()
+                final_url = str(getattr(response, "url", "") or current)
+                final_ok, _ = classify_host(final_url, extra_first_party)
+                if not final_ok or not _usable_url(final_url):
+                    return ""
+                ctype = _header_get(getattr(response, "headers", None), "Content-Type").lower()
+                if "html" not in ctype and "text" not in ctype and ctype:
+                    return ""
+                return html_to_text(_read_bounded_text(response, MAX_PAGE_BYTES))
+        return ""
     except Exception:
         logger.info("Page fetch skipped for %s", url)
         return ""
@@ -505,8 +571,13 @@ def _tavily_search(
             query=query,
             used_for=used_for,
         )
-    except Exception:
-        logger.exception("Tavily search failed for query %s", query)
+    except Exception as exc:
+        logger.warning(
+            "Tavily search failed for query %s (%s): %s",
+            query,
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
         return []
 
 
@@ -531,11 +602,11 @@ def _finnhub_news(ticker: str, extra_first_party: Optional[Iterable[str]] = None
     try:
         response = requests.get(
             FINNHUB_NEWS_URL,
+            headers={"X-Finnhub-Token": key},
             params={
                 "symbol": ticker,
                 "from": start.isoformat(),
                 "to": end.isoformat(),
-                "token": key,
             },
             timeout=REQUEST_TIMEOUT,
         )
@@ -545,8 +616,13 @@ def _finnhub_news(ticker: str, extra_first_party: Optional[Iterable[str]] = None
             extra_first_party=extra_first_party,
             used_for="firm",
         )
-    except Exception:
-        logger.exception("Finnhub company news unavailable for %s", ticker)
+    except Exception as exc:
+        logger.warning(
+            "Finnhub company news unavailable for %s (%s): %s",
+            ticker,
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
         return []
 
 

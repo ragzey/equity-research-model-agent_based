@@ -21,6 +21,14 @@ def _finite(value: Any) -> Optional[float]:
     return number
 
 
+def _first_finite(*values: Any) -> Optional[float]:
+    for value in values:
+        number = _finite(value)
+        if number is not None:
+            return number
+    return None
+
+
 def _positive(value: Any) -> Optional[float]:
     number = _finite(value)
     if number is None or number <= 0:
@@ -66,18 +74,15 @@ def extract_street_snapshot(
     revenue_source = str(consensus.get("source") or "")
     revenue_growth = _finite(consensus.get("growth"))
     forward_growth = revenue_growth if _is_forward_growth_source(revenue_source) else None
-    cons_feps = _finite(consensus.get("forward_eps"))
-    forward_eps = (
-        cons_feps
-        if cons_feps is not None
-        else _finite(
-            info.get("forwardEps")
-            if info.get("forwardEps") is not None
-            else info.get("epsForward")
-        )
+    forward_eps = _first_finite(
+        consensus.get("forward_eps"),
+        info.get("forwardEps"),
+        info.get("epsForward"),
     )
-    cons_eg = _finite(consensus.get("eps_growth"))
-    eps_growth = cons_eg if cons_eg is not None else _finite(info.get("earningsGrowth"))
+    eps_growth = _first_finite(
+        consensus.get("eps_growth"),
+        info.get("earningsGrowth"),
+    )
     return {
         "target_mean": _positive(info.get("targetMeanPrice")),
         "target_median": _positive(info.get("targetMedianPrice")),
@@ -87,7 +92,10 @@ def extract_street_snapshot(
         "recommendation_mean": _finite(info.get("recommendationMean")),
         "recommendation_key": str(info.get("recommendationKey") or "").strip() or None,
         "forward_eps": forward_eps,
-        "trailing_eps": _finite(info.get("trailingEps") or info.get("epsTrailingTwelveMonths")),
+        "trailing_eps": _first_finite(
+            info.get("trailingEps"),
+            info.get("epsTrailingTwelveMonths"),
+        ),
         "forward_pe": _finite(info.get("forwardPE")),
         "trailing_pe": _finite(info.get("trailingPE")),
         "eps_growth": eps_growth,
@@ -109,10 +117,12 @@ def build_street_comparison(
 ) -> Dict[str, Any]:
     """Compare accepted model outputs with Yahoo Street fields. Python only."""
     street = dict(snapshot or {})
-    street_pt = street.get("target_mean") or street.get("target_median")
+    target_mean = _positive(street.get("target_mean"))
+    target_median = _positive(street.get("target_median"))
+    street_pt = target_mean if target_mean is not None else target_median
     street_eps = street.get("forward_eps")
     street_growth = street.get("forward_revenue_growth")
-    pt_gap = _gap(_finite(model_price_target), _positive(street_pt))
+    pt_gap = _gap(_finite(model_price_target), street_pt)
     eps_gap = _gap(_finite(model_year1_eps), _finite(street_eps))
     growth_gap = None
     model_g = _finite(model_growth)
@@ -153,8 +163,8 @@ def build_street_comparison(
     return {
         "source": street.get("source") or "Yahoo Finance",
         "n_analysts": street.get("n_analysts"),
-        "target_mean": street.get("target_mean"),
-        "target_median": street.get("target_median"),
+        "target_mean": target_mean,
+        "target_median": target_median,
         "target_high": street.get("target_high"),
         "target_low": street.get("target_low"),
         "recommendation_key": street.get("recommendation_key"),
@@ -183,12 +193,16 @@ def build_thesis_spine(comparison: Dict[str, Any]) -> str:
     if pt.get("street") is not None and pt.get("model") is not None:
         count = (
             f" ({int(n_analysts)} analysts)"
-            if n_analysts is not None
+            if n_analysts is not None and n_analysts > 0
             else ""
         )
         gap = pt.get("gap")
         gap_text = f" ({gap:+.1%})" if gap is not None else ""
-        pt_kind = "mean" if comparison.get("target_mean") is not None else "median"
+        pt_kind = (
+            "mean"
+            if _positive(comparison.get("target_mean")) is not None
+            else "median"
+        )
         parts.append(
             f"The Street {pt_kind} 12-month target is ${pt['street']:,.2f}{count} "
             f"versus this model's ${pt['model']:,.2f}{gap_text}."

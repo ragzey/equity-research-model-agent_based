@@ -199,13 +199,25 @@ def infer_working_capital_view(
     nwc_to_sales: Optional[float],
     delta_nwc: Optional[float],
     delta_revenue: Optional[float],
+    *,
+    revenue: Optional[float] = None,
 ) -> str:
     if nwc_to_sales is None and delta_nwc is None:
         return "insufficient"
-    if delta_nwc is not None and delta_revenue is not None and abs(delta_revenue) > 1e-9:
-        if delta_nwc / abs(delta_revenue) >= NWC_ABSORBING:
+    material_growth = (
+        delta_revenue is not None
+        and delta_revenue > 1e-9
+        and (
+            revenue is None
+            or abs(revenue) <= 1e-9
+            or delta_revenue >= abs(revenue) * 0.01
+        )
+    )
+    if delta_nwc is not None and material_growth:
+        incremental = delta_nwc / float(delta_revenue)
+        if incremental >= NWC_ABSORBING:
             return "absorbing"
-        if delta_nwc / abs(delta_revenue) <= -NWC_ABSORBING:
+        if incremental <= -NWC_ABSORBING:
             return "releasing"
         return "stable"
     if nwc_to_sales is not None and nwc_to_sales <= 0:
@@ -239,12 +251,41 @@ def measure_operating_cycle(
     classifier_sales_to_capital: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Python ledger metrics. No LLM. Missing lines become insufficient views."""
-    income_rows = _period_rows(income_statement)
-    balance_rows = _period_rows(balance_sheet)
-    latest_income = income_rows[-1][1] if income_rows else {}
-    prior_income = income_rows[-2][1] if len(income_rows) >= 2 else {}
-    latest_bs = balance_rows[-1][1] if balance_rows else {}
-    prior_bs = balance_rows[-2][1] if len(balance_rows) >= 2 else {}
+    raw_income = _period_rows(income_statement)
+    raw_balance = _period_rows(balance_sheet)
+    income_rows = [
+        (period, row)
+        for period, row in raw_income
+        if (rev := _match(row, REVENUE_LABELS, contains=("total revenue",))) is not None
+        and rev > 0
+    ] or raw_income
+    balance_rows = [
+        (period, row)
+        for period, row in raw_balance
+        if _nwc(row) is not None or _ppe(row) is not None
+    ] or raw_balance
+
+    inc_by_key = {_period_sort_key(period): row for period, row in income_rows}
+    bs_by_key = {_period_sort_key(period): row for period, row in balance_rows}
+    common_keys = sorted(set(inc_by_key) & set(bs_by_key))
+    if len(common_keys) >= 2:
+        latest_income = inc_by_key[common_keys[-1]]
+        prior_income = inc_by_key[common_keys[-2]]
+        latest_bs = bs_by_key[common_keys[-1]]
+        prior_bs = bs_by_key[common_keys[-2]]
+    elif len(common_keys) == 1:
+        anchor_key = common_keys[0]
+        latest_income = inc_by_key[anchor_key]
+        latest_bs = bs_by_key[anchor_key]
+        earlier_inc = [row for period, row in income_rows if _period_sort_key(period) < anchor_key]
+        earlier_bs = [row for period, row in balance_rows if _period_sort_key(period) < anchor_key]
+        prior_income = earlier_inc[-1] if earlier_inc else {}
+        prior_bs = earlier_bs[-1] if earlier_bs else {}
+    else:
+        latest_income = income_rows[-1][1] if income_rows else {}
+        prior_income = income_rows[-2][1] if len(income_rows) >= 2 else {}
+        latest_bs = balance_rows[-1][1] if balance_rows else {}
+        prior_bs = balance_rows[-2][1] if len(balance_rows) >= 2 else {}
 
     revenue = _match(latest_income, REVENUE_LABELS, contains=("total revenue",))
     prior_revenue = _match(prior_income, REVENUE_LABELS, contains=("total revenue",))
@@ -334,7 +375,9 @@ def measure_operating_cycle(
         observed_stc = clip_sales_to_capital(observed_stc, classifier or 1.8)
 
     ccc_view = infer_cash_conversion_view(ccc, prior_ccc)
-    wc_view = infer_working_capital_view(nwc_to_sales, delta_nwc, delta_revenue)
+    wc_view = infer_working_capital_view(
+        nwc_to_sales, delta_nwc, delta_revenue, revenue=revenue
+    )
     reinvestment_view = infer_reinvestment_view(implied_stc, classifier, capital_released)
 
     return {

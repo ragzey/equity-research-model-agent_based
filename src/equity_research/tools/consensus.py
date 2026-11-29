@@ -40,58 +40,74 @@ def _as_eps(value: Any) -> Optional[float]:
     return number
 
 
-def _column_preference(frame: Any) -> Optional[str]:
+def _lookup_key(keys: Any, targets: Tuple[str, ...]) -> Optional[Any]:
     try:
-        columns = list(frame.columns)
+        mapping = {str(item).strip().lower(): item for item in keys}
     except Exception:
         return None
-    for column in ("+1y", "0y", "+1q"):
-        if column in columns:
-            return column
+    for target in targets:
+        if target in mapping:
+            return mapping[target]
     return None
 
 
-def _row_value(frame: Any, names: Tuple[str, ...], column: str) -> Optional[Any]:
-    lowered = {str(index).strip().lower(): index for index in getattr(frame, "index", [])}
-    for name in names:
-        if name in lowered:
-            try:
-                return frame.loc[lowered[name], column]
-            except Exception:
-                return None
+def _estimate_cell(frame: Any, horizon: str, metric_names: Tuple[str, ...]) -> Optional[Any]:
+    """Read (horizon, metric) supporting both native yfinance rows and transposed tables."""
+    index = getattr(frame, "index", None)
+    columns = getattr(frame, "columns", None)
+    if index is None or columns is None:
+        return None
+
+    # Native yfinance layout: period horizons (+1y, 0y) are rows; metrics (growth, avg) are columns.
+    row_key = _lookup_key(index, (horizon.lower(),))
+    col_key = _lookup_key(columns, metric_names)
+    if row_key is not None and col_key is not None:
+        try:
+            return frame.loc[row_key, col_key]
+        except Exception:
+            pass
+
+    # Transposed compatibility layout: horizons are columns; metrics are rows.
+    t_col = _lookup_key(columns, (horizon.lower(),))
+    t_row = _lookup_key(index, metric_names)
+    if t_row is not None and t_col is not None:
+        try:
+            return frame.loc[t_row, t_col]
+        except Exception:
+            pass
+
     return None
 
 
-def _annual_columns(frame: Any) -> Tuple[str, ...]:
-    try:
-        columns = list(frame.columns)
-    except Exception:
-        return ()
-    return tuple(col for col in ("+1y", "0y") if col in columns)
+def _growth_and_horizon_from_estimate_frame(
+    frame: Any,
+) -> Tuple[Optional[float], Optional[str]]:
+    if frame is None or getattr(frame, "empty", None):
+        return None, None
+    for horizon in ("+1y", "0y"):
+        parsed = _as_growth(
+            _estimate_cell(frame, horizon, ("growth",)),
+            already_decimal=True,
+        )
+        if parsed is not None:
+            return parsed, horizon
+    return None, None
 
 
 def _growth_from_estimate_frame(frame: Any) -> Optional[float]:
-    if frame is None:
-        return None
-    empty = getattr(frame, "empty", None)
-    if empty:
-        return None
-    for column in _annual_columns(frame):
-        parsed = _as_growth(_row_value(frame, ("growth",), column), already_decimal=True)
-        if parsed is not None:
-            return parsed
-    return None
+    growth, _horizon = _growth_and_horizon_from_estimate_frame(frame)
+    return growth
 
 
 def _eps_from_estimate_frame(frame: Any) -> Tuple[Optional[float], Optional[float]]:
-    if frame is None:
+    if frame is None or getattr(frame, "empty", None):
         return None, None
-    empty = getattr(frame, "empty", None)
-    if empty:
-        return None, None
-    for column in _annual_columns(frame):
-        eps = _as_eps(_row_value(frame, ("avg", "average", "mean"), column))
-        growth = _as_growth(_row_value(frame, ("growth",), column), already_decimal=True)
+    for horizon in ("+1y", "0y"):
+        eps = _as_eps(_estimate_cell(frame, horizon, ("avg", "average", "mean")))
+        growth = _as_growth(
+            _estimate_cell(frame, horizon, ("growth",)),
+            already_decimal=True,
+        )
         if eps is not None or growth is not None:
             return eps, growth
     return None, None
@@ -102,7 +118,7 @@ def extract_consensus_growth(
     info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Read Yahoo +1y revenue-estimate growth when present.
+    Read Yahoo +1y (or 0y) revenue-estimate growth when present.
 
     Trailing `revenueGrowth` is used only if the estimate table is missing.
     This is sell-side consensus, not a company forecast.
@@ -111,7 +127,11 @@ def extract_consensus_growth(
 
     clean = resolve_listed_symbol(ticker) or ticker.strip().upper()
     cached = cache_get("consensus", clean, TTL_CONSENSUS)
-    if isinstance(cached, dict) and "forward_eps" in cached:
+    if (
+        isinstance(cached, dict)
+        and "forward_eps" in cached
+        and int(cached.get("schema_version") or 1) >= 2
+    ):
         return cached
 
     source = None
@@ -120,9 +140,11 @@ def extract_consensus_growth(
     eps_growth = None
     try:
         stock = yf.Ticker(clean)
-        growth = _growth_from_estimate_frame(getattr(stock, "revenue_estimate", None))
-        if growth is not None:
-            source = "yahoo_revenue_estimate_+1y"
+        growth, horizon = _growth_and_horizon_from_estimate_frame(
+            getattr(stock, "revenue_estimate", None)
+        )
+        if growth is not None and horizon:
+            source = f"yahoo_revenue_estimate_{horizon}"
         try:
             forward_eps, eps_growth = _eps_from_estimate_frame(
                 getattr(stock, "earnings_estimate", None)
@@ -147,6 +169,7 @@ def extract_consensus_growth(
         ),
         "forward_eps": forward_eps,
         "eps_growth": eps_growth,
+        "schema_version": 2,
     }
     if growth is not None or forward_eps is not None or eps_growth is not None:
         cache_set("consensus", clean, result)

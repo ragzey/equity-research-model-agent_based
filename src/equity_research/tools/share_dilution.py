@@ -169,16 +169,28 @@ def resolve_diluted_shares(
     effective_basic = basic
     source = "yahoo_basic_sharesOutstanding"
 
+    market_cap = _finite(market.get("marketCap"))
+    price: Optional[float] = None
+    for candidate_price in (
+        share_price,
+        market.get("currentPrice"),
+        market.get("regularMarketPrice"),
+    ):
+        parsed_price = _finite(candidate_price)
+        if parsed_price is not None and parsed_price > 0:
+            price = parsed_price
+            break
+    cap_implied = (
+        market_cap / price
+        if (market_cap is not None and market_cap > 0 and price is not None and price > 0)
+        else None
+    )
+
     implied = _finite(market.get("impliedSharesOutstanding"))
     if implied is not None and implied > best_shares:
-        market_cap = _finite(market.get("marketCap"))
-        price = _finite(share_price or market.get("currentPrice") or market.get("regularMarketPrice"))
         matches_cap = (
-            market_cap is not None
-            and market_cap > 0
-            and price is not None
-            and price > 0
-            and abs(implied - (market_cap / price)) / (market_cap / price) <= 0.15
+            cap_implied is not None
+            and abs(implied - cap_implied) / cap_implied <= 0.15
         )
         if matches_cap or implied <= basic * MAX_STATEMENT_OVERHANG_RATIO:
             best_shares = implied
@@ -193,13 +205,19 @@ def resolve_diluted_shares(
     stmt_diluted, stmt_source = _latest_statement_diluted_shares(
         income_statement, ttm_financials=ttm_financials
     )
-    if (
-        stmt_diluted is not None
-        and stmt_diluted > best_shares
-        and stmt_diluted <= best_shares * MAX_STATEMENT_OVERHANG_RATIO
-    ):
-        best_shares = stmt_diluted
-        source = stmt_source or "statement_diluted_average_shares"
+    if stmt_diluted is not None and stmt_diluted > best_shares:
+        stmt_matches_cap = (
+            cap_implied is not None
+            and abs(stmt_diluted - cap_implied) / cap_implied <= 0.15
+        )
+        if stmt_matches_cap or stmt_diluted <= best_shares * MAX_STATEMENT_OVERHANG_RATIO:
+            prev_single_class = source == "yahoo_basic_sharesOutstanding"
+            best_shares = stmt_diluted
+            if stmt_matches_cap and prev_single_class and stmt_diluted > basic * 1.15:
+                effective_basic = stmt_diluted
+                source = f"{stmt_source or 'statement_diluted_average_shares'}_multiclass"
+            else:
+                source = stmt_source or "statement_diluted_average_shares"
 
     overhang_pct = (best_shares / effective_basic - 1.0) if effective_basic > 0 else 0.0
     return {

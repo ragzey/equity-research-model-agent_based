@@ -142,9 +142,11 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
     info = state.get("market_info") or {}
     if (
         street.get("target_mean")
+        or street.get("target_median")
         or street.get("forward_eps")
         or street.get("n_analysts")
         or info.get("targetMeanPrice")
+        or info.get("targetMedianPrice")
         or info.get("forwardEps")
     ):
         n_analysts = street.get("n_analysts")
@@ -152,7 +154,7 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
         if n_analysts is not None:
             try:
                 nf = float(n_analysts)
-                if nf == nf and nf not in (float("inf"), float("-inf")):
+                if nf == nf and nf not in (float("inf"), float("-inf")) and int(nf) > 0:
                     valid_n = int(nf)
             except (TypeError, ValueError):
                 valid_n = None
@@ -160,7 +162,7 @@ def build_source_register(state: Dict[str, Any]) -> List[Dict[str, str]]:
             _row(
                 "Street consensus",
                 (
-                    "Yahoo targetMeanPrice, forwardEps, and analyst count"
+                    "Yahoo targetMeanPrice/targetMedianPrice, forwardEps, and analyst count"
                     + (f" ({valid_n} analysts)" if valid_n is not None else "")
                     + ". Not management guidance."
                 ),
@@ -313,6 +315,17 @@ def _clean_cell(text: Any) -> str:
     return " ".join(str(text or "").split()).replace("|", "\\|")
 
 
+def _md_url(url: str) -> str:
+    return (
+        str(url or "")
+        .strip()
+        .replace(" ", "%20")
+        .replace("|", "%7C")
+        .replace("(", "%28")
+        .replace(")", "%29")
+    )
+
+
 def sources_markdown(rows: Optional[List[Dict[str, str]]]) -> str:
     if not rows:
         return "No sourced inputs were recorded on the ledger for this run."
@@ -322,7 +335,7 @@ def sources_markdown(rows: Optional[List[Dict[str, str]]]) -> str:
     ]
     for row in rows:
         detail = _clean_cell(row.get("detail") or "")
-        url = (row.get("url") or "").strip()
+        url = _md_url(row.get("url") or "")
         if url:
             detail = f"{detail} [link]({url})"
         lines.append(

@@ -34,6 +34,9 @@ PROVIDERS = ("openai", "gemini")
 _API_KEY: ContextVar[Optional[str]] = ContextVar("desk_llm_api_key", default=None)
 _MODEL: ContextVar[Optional[str]] = ContextVar("desk_llm_model", default=None)
 _PROVIDER: ContextVar[Optional[str]] = ContextVar("desk_llm_provider", default=None)
+_BASE_ENV: ContextVar[Optional[Dict[str, Optional[str]]]] = ContextVar(
+    "desk_llm_base_env", default=None
+)
 _ENV_LOCK = threading.RLock()
 _ENV_KEYS = (
     "OPENAI_API_KEY",
@@ -61,13 +64,26 @@ class LLMCallError(RuntimeError):
 
 
 def redact_secrets(text: str) -> str:
-    """Strip API keys from logs and error strings."""
+    """Strip API keys, tokens, and auth headers from logs and error strings."""
     if not text:
         return text
     redacted = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(text))
     redacted = re.sub(r"AIza[0-9A-Za-z_-]{8,}", "AIza***", redacted)
     redacted = re.sub(r"AQ\.[A-Za-z0-9_-]{8,}", "AQ.***", redacted)
-    return re.sub(r"(Bearer\s+)\S+", r"\1***", redacted, flags=re.IGNORECASE)
+    redacted = re.sub(r"tvly-[A-Za-z0-9_-]{8,}", "tvly-***", redacted)
+    redacted = re.sub(r"(Bearer\s+)\S+", r"\1***", redacted, flags=re.IGNORECASE)
+    redacted = re.sub(
+        r"((?:X-Finnhub-Token|X-API-Key)\s*[:=]\s*)\S+",
+        r"\1***",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"([?&](?:token|api_key|apikey|key)=)[^&\s\"'<>]+",
+        r"\1***",
+        redacted,
+        flags=re.IGNORECASE,
+    )
 
 
 def _clean_model(value: Optional[str]) -> Optional[str]:
@@ -157,13 +173,30 @@ def _env_api_key(provider: str) -> str:
     return ""
 
 
+_OPENAI_MODEL_PREFIXES = ("gpt-", "o1", "o3", "o4", "chatgpt")
+
+
+def _model_vendor_hint(model: Optional[str]) -> Optional[str]:
+    token = (model or "").strip().lower()
+    if not token:
+        return None
+    if token.startswith("gemini"):
+        return "gemini"
+    if token.startswith(_OPENAI_MODEL_PREFIXES):
+        return "openai"
+    return None
+
+
 def resolve_llm() -> Tuple[str, str, str]:
     ctx_key = _clean_api_key(_API_KEY.get())
     ctx_model = _clean_model(_MODEL.get())
     ctx_provider = _PROVIDER.get()
-    # If caller supplied an explicit session key without an explicit session provider,
+    # If caller supplied an explicit session key or model without an explicit session provider,
     # infer provider from the session key/model rather than a stale env LLM_PROVIDER.
-    explicit = ctx_provider or (None if ctx_key else os.getenv("LLM_PROVIDER"))
+    model_hint = _model_vendor_hint(ctx_model) if not ctx_key else None
+    explicit = ctx_provider or model_hint or (
+        None if (ctx_key or ctx_model) else os.getenv("LLM_PROVIDER")
+    )
     probe_key = ctx_key or _clean_api_key(os.getenv("OPENAI_API_KEY")) or _clean_api_key(
         os.getenv("GEMINI_API_KEY")
     ) or _clean_api_key(os.getenv("GOOGLE_API_KEY"))
@@ -206,11 +239,17 @@ def _use_reasoning_none(model: str, provider: str) -> bool:
     return bool(_GPT5_MODEL_RE.match((model or "").strip()))
 
 
+def _unwrap_error_payload(data: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    return data if isinstance(data, dict) else None
+
+
 def _response_error_blob(response: requests.Response) -> str:
     chunks = [str(getattr(response, "text", "") or ""), str(getattr(response, "reason", "") or "")]
     try:
-        data = response.json()
-        if isinstance(data, dict):
+        data = _unwrap_error_payload(response.json())
+        if data is not None:
             err = data.get("error")
             if isinstance(err, dict):
                 chunks.append(str(err.get("message") or ""))
@@ -261,14 +300,51 @@ def llm_session(
 
     _ENV_LOCK.acquire()
     previous = {name: os.environ.get(name) for name in _ENV_KEYS}
-    tokens: List[Tuple[ContextVar[Optional[str]], Any]] = []
+    tokens: List[Tuple[ContextVar[Any], Any]] = []
     try:
+        base_env = _BASE_ENV.get()
+        if base_env is None:
+            base_env = dict(previous)
+            tokens.append((_BASE_ENV, _BASE_ENV.set(base_env)))
+        has_outer = bool(_API_KEY.get() or _MODEL.get() or _PROVIDER.get())
+        outer_provider = resolve_llm()[2] if has_outer else None
+        if cleaned_provider:
+            target_provider: Optional[str] = cleaned_provider
+        elif cleaned_key:
+            target_provider = infer_provider(cleaned_key, cleaned_model or "", None)
+        elif cleaned_model:
+            target_provider = _model_vendor_hint(cleaned_model) or outer_provider
+        else:
+            target_provider = outer_provider
+
+        switching_provider = (
+            has_outer
+            and target_provider is not None
+            and outer_provider is not None
+            and target_provider != outer_provider
+        )
+        if switching_provider:
+            # Restore pre-session environment so an outer session's injected key/model
+            # cannot leak across providers via os.environ inside the inner session.
+            for name in _ENV_KEYS:
+                orig = base_env.get(name)
+                if orig is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = orig
         if cleaned_key:
             tokens.append((_API_KEY, _API_KEY.set(cleaned_key)))
+        elif switching_provider:
+            # Never inherit an outer provider's secret into a different provider's session.
+            tokens.append((_API_KEY, _API_KEY.set(None)))
         if cleaned_model:
             tokens.append((_MODEL, _MODEL.set(cleaned_model)))
+        elif switching_provider:
+            tokens.append((_MODEL, _MODEL.set(None)))
         if cleaned_provider:
             tokens.append((_PROVIDER, _PROVIDER.set(cleaned_provider)))
+        elif switching_provider:
+            tokens.append((_PROVIDER, _PROVIDER.set(None)))
         key, resolved_model, resolved_provider = resolve_llm()
         os.environ["LLM_PROVIDER"] = resolved_provider
         if resolved_provider == "gemini":
@@ -290,6 +366,9 @@ def llm_session(
             else:
                 os.environ[name] = prior
         _ENV_LOCK.release()
+
+
+_JSON_OBJ_START_RE = re.compile(r'^\{\s*"(?:\\.|[^"\\])*"\s*:')
 
 
 def parse_json_object(text: str) -> Optional[Dict[str, Any]]:
@@ -314,21 +393,25 @@ def parse_json_object(text: str) -> Optional[Dict[str, Any]]:
         decoder = json.JSONDecoder()
         idx = payload.find("{")
         while idx != -1:
+            snippet = payload[idx:]
             try:
-                obj, _ = decoder.raw_decode(payload[idx:])
+                obj, _ = decoder.raw_decode(snippet)
                 if isinstance(obj, dict):
                     return obj
             except json.JSONDecodeError:
-                pass
+                # If a genuine top-level JSON object failed to decode (e.g. truncated),
+                # do not descend into nested `{...}` fragments and return an inner object.
+                if _JSON_OBJ_START_RE.match(snippet):
+                    return None
             idx = payload.find("{", idx + 1)
         return None
 
 
 def _error_from_response(response: requests.Response, provider: str) -> str:
     try:
-        data = response.json()
+        data = _unwrap_error_payload(response.json())
         message = ""
-        if isinstance(data, dict):
+        if data is not None:
             err = data.get("error")
             if isinstance(err, dict):
                 message = str(err.get("message") or "")
@@ -438,7 +521,7 @@ def chat_text(
             raise
         except Exception as exc:
             last_error = redact_secrets(str(exc) or f"{provider} request failed.")
-            logger.exception("LLM chat call failed.")
+            logger.error("LLM chat call failed (%s): %s", type(exc).__name__, last_error)
             if not retried_network:
                 retried_network = True
                 time.sleep(0.5)

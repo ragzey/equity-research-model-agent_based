@@ -29,10 +29,10 @@ def aggregator_node(state: EquityResearchState) -> Dict[str, Any]:
 
     Returns a partial state update dict for LangGraph (not a full state copy).
     """
-    ticker = state["ticker"].strip().upper()
-    listed = resolve_listed_symbol(ticker) or ticker
-    if listed != ticker:
-        logger.info("Mapped issuer %s to listed ticker %s.", ticker, listed)
+    raw_ticker = str(state["ticker"] or "").strip()
+    listed = resolve_listed_symbol(raw_ticker) or raw_ticker.upper()
+    if listed != raw_ticker.upper():
+        logger.info("Mapped issuer %s to listed ticker %s.", raw_ticker, listed)
     ticker = listed
     logger.info("Aggregator starting data pull for %s", ticker)
 

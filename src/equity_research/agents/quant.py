@@ -47,34 +47,70 @@ CASH_LABELS = (
 )
 
 
+def _finite(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if numeric != numeric or numeric in (float("inf"), float("-inf")):
+        return None
+    return numeric
+
+
+def _latest_positive_close(history: Any) -> Optional[float]:
+    if history is None or getattr(history, "empty", True):
+        return None
+    try:
+        closes = history["Close"]
+        if hasattr(closes, "columns") and len(closes.columns) >= 1:
+            closes = closes.iloc[:, 0]
+        if hasattr(closes, "dropna"):
+            closes = closes.dropna()
+        for idx in range(len(closes) - 1, -1, -1):
+            val = _finite(closes.iloc[idx])
+            if val is not None and val > 0:
+                return val
+    except Exception:
+        return None
+    return None
+
+
 def _latest_market_price(stock: Optional[yf.Ticker], info: Dict[str, Any]) -> float:
-    price = info.get("currentPrice") or info.get("regularMarketPrice")
-    if price is None and stock is not None:
+    for key in ("currentPrice", "regularMarketPrice"):
+        candidate = _finite(info.get(key))
+        if candidate is not None and candidate > 0:
+            return candidate
+    if stock is not None:
         history = stock.history(period="5d")
-        if history is not None and not history.empty:
-            price = history["Close"].iloc[-1]
-    if price is None or float(price) <= 0:
-        raise ValueError("A positive current stock price is required.")
-    return float(price)
+        close = _latest_positive_close(history)
+        if close is not None:
+            return close
+    raise ValueError("A positive current stock price is required.")
 
 
 def fetch_ten_year_treasury_yield() -> float:
     """Live 10-year Treasury yield from Yahoo (^TNX is quoted in percent)."""
-    cached = cache_get("treasury", "10y", TTL_TREASURY)
-    if cached is not None:
-        return float(cached)
+    cached = _finite(cache_get("treasury", "10y", TTL_TREASURY))
+    if cached is not None and cached > 0:
+        return cached
     logger.info("Fetching live 10-year Treasury yield from %s", TREASURY_10Y_TICKER)
     treasury = yf.Ticker(TREASURY_10Y_TICKER)
     try:
         info = treasury.info or {}
     except Exception:
         info = {}
-    yield_percent = info.get("regularMarketPrice") or info.get("currentPrice")
+    yield_percent: Optional[float] = None
+    for key in ("regularMarketPrice", "currentPrice"):
+        candidate = _finite(info.get(key))
+        if candidate is not None and candidate > 0:
+            yield_percent = candidate
+            break
     if yield_percent is None:
         history = treasury.history(period="5d")
-        if history is not None and not history.empty:
-            yield_percent = history["Close"].iloc[-1]
-    if yield_percent is None or float(yield_percent) <= 0:
+        yield_percent = _latest_positive_close(history)
+    if yield_percent is None or yield_percent <= 0:
         raise ValueError("Could not fetch a valid live 10-year Treasury yield.")
     result = float(yield_percent) / 100.0
     logger.info("Live 10-year Treasury yield: %.2f%%", result * 100)
@@ -86,12 +122,12 @@ def _normalize(value: Any) -> str:
     return str(value).strip().lower()
 
 
-def _max_period(keys: Any) -> Any:
+def _sorted_periods_desc(keys: Any) -> list[Any]:
     items = list(keys)
     try:
-        return max(items)
+        return sorted(items, reverse=True)
     except TypeError:
-        return max(items, key=lambda k: str(k))
+        return sorted(items, key=lambda k: str(k), reverse=True)
 
 
 def _latest_balance_row(balance_sheet: Dict[Any, Any]) -> Dict[str, Any]:
@@ -107,15 +143,32 @@ def _latest_balance_row(balance_sheet: Dict[Any, Any]) -> Dict[str, Any]:
     # market_api DataFrame.to_dict(): {period: {line item: value}}
     first_keys = {_normalize(key) for key in first_value}
     if any("debt" in key or "cash" in key or "asset" in key for key in first_keys):
-        latest = _max_period(balance_sheet.keys())
-        return {_normalize(k): v for k, v in (balance_sheet[latest] or {}).items()}
+        ordered = _sorted_periods_desc(balance_sheet.keys())
+        fallback_row: Dict[str, Any] = {}
+        for period in ordered:
+            raw_row = balance_sheet.get(period)
+            if not isinstance(raw_row, dict) or not raw_row:
+                continue
+            norm_row = {_normalize(k): v for k, v in raw_row.items()}
+            if not fallback_row:
+                fallback_row = norm_row
+            if any(
+                _first_number(norm_row, labels) is not None
+                for labels in (DEBT_LABELS, CURRENT_DEBT_LABELS, LONG_DEBT_LABELS, CASH_LABELS)
+            ):
+                return norm_row
+        return fallback_row
 
     # Metric-major compatibility: {line item: {period: value}}
     result: Dict[str, Any] = {}
     for metric, observations in balance_sheet.items():
         if isinstance(observations, dict) and observations:
-            latest = _max_period(observations.keys())
-            result[_normalize(metric)] = observations[latest]
+            norm_metric = _normalize(metric)
+            for period in _sorted_periods_desc(observations.keys()):
+                val = _finite(observations.get(period))
+                if val is not None:
+                    result[norm_metric] = val
+                    break
     return result
 
 
@@ -240,19 +293,41 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
 
     stock = None
     info = dict(state.get("market_info") or {})
-    needs_live_quote = not (
-        info.get("currentPrice") or info.get("regularMarketPrice")
-    ) or not info.get("sharesOutstanding") or info.get("beta") is None
+    needs_live_quote = (
+        (_finite(info.get("currentPrice")) or 0) <= 0
+        and (_finite(info.get("regularMarketPrice")) or 0) <= 0
+    ) or (_finite(info.get("sharesOutstanding")) or 0) <= 0 or _finite(info.get("beta")) is None
     if needs_live_quote:
         stock = yf.Ticker(ticker)
         try:
             live_info = stock.info or {}
         except Exception:
             live_info = {}
-        info = {**info, **live_info}
+        for key, value in (live_info or {}).items():
+            if value is None or value == "":
+                continue
+            if isinstance(value, float) and (
+                value != value or value in (float("inf"), float("-inf"))
+            ):
+                continue
+            existing = info.get(key)
+            existing_missing = existing is None or existing == "" or (
+                isinstance(existing, float)
+                and (existing != existing or existing in (float("inf"), float("-inf")))
+            )
+            if not existing_missing and key in {
+                "currentPrice",
+                "regularMarketPrice",
+                "sharesOutstanding",
+                "marketCap",
+            }:
+                ex_num = _finite(existing)
+                existing_missing = ex_num is None or ex_num <= 0
+            if existing_missing:
+                info[key] = value
     share_price = _latest_market_price(stock, info)
-    beta = info.get("beta")
-    if beta is None:
+    beta_value = _finite(info.get("beta"))
+    if beta_value is None:
         raise ValueError("Beta is unavailable; provide a reviewed beta before running CAPM.")
     ttm_financials = state.get("ttm_financials")
     share_info = resolve_diluted_shares(
@@ -262,7 +337,6 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         share_price=share_price,
     )
     shares = float(share_info["shares"])
-    beta_value = float(beta)
     market_cap = share_price * shares
 
     risk_free_rate = fetch_ten_year_treasury_yield()
@@ -363,27 +437,24 @@ def quant_analyst_node(state: EquityResearchState) -> Dict[str, Any]:
         balance_sheet, ttm_balance=ttm_balance
     )
     ebit_icr, interest_icr = extract_ebit_and_interest(income_statement)
-    raw_interest = (
-        anchor.get("interest_expense")
-        if anchor.get("interest_expense") is not None
-        else interest_icr
-    )
-    interest_expense: Optional[float] = None
-    if raw_interest is not None:
-        try:
-            parsed_int = float(raw_interest)
-            if parsed_int == parsed_int and parsed_int not in (float("inf"), float("-inf")):
-                interest_expense = abs(parsed_int)
-        except (TypeError, ValueError):
-            interest_expense = None
-    ebit = base_ebit if base_ebit is not None else ebit_icr
+    anchor_interest = _finite(anchor.get("interest_expense"))
+    annual_interest = _finite(interest_icr)
+    used_annual_interest_fallback = anchor_interest is None and annual_interest is not None
+    raw_interest = anchor_interest if anchor_interest is not None else annual_interest
+    interest_expense: Optional[float] = abs(raw_interest) if raw_interest is not None else None
+    # Match numerator & denominator periods for synthetic credit rating ICR:
+    # if TTM interest was unavailable and we fell back to annual interest, pair it with annual EBIT.
+    if used_annual_interest_fallback and ebit_icr is not None:
+        ebit_for_icr: Optional[float] = ebit_icr
+    else:
+        ebit_for_icr = base_ebit if base_ebit is not None else ebit_icr
     outstanding_bonds = state.get("outstanding_bonds") or []
 
     if total_debt == 0 and not outstanding_bonds:
         debt_results = _no_debt_result(risk_free_rate)
     else:
         debt_results = calculate_cost_of_debt(
-            ebit=ebit,
+            ebit=ebit_for_icr,
             interest_expense=interest_expense if interest_expense is not None else 0.0,
             outstanding_bonds=outstanding_bonds or None,
             risk_free_rate=risk_free_rate,

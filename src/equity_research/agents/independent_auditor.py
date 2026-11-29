@@ -123,6 +123,10 @@ _STREET_MEAN_PT_RE = re.compile(
     r"(Street mean 12-month target is )(\$[0-9,]+\.\d{2})",
     re.IGNORECASE,
 )
+_STREET_MEDIAN_PT_RE = re.compile(
+    r"(Street median 12-month target is )(\$[0-9,]+\.\d{2})",
+    re.IGNORECASE,
+)
 _FAIR_RE = re.compile(
     r"(blended fair value is )(\$[0-9,]+\.\d{2})",
     re.IGNORECASE,
@@ -212,22 +216,45 @@ def clip_peer_selection(
     state: EquityResearchState,
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     target = str(state.get("ticker") or "").strip().upper()
-    harvested = [
-        str(row.get("ticker") or "").strip().upper()
-        for row in (state.get("discovered_peers") or {}).get("candidates") or []
-        if isinstance(row, dict)
-    ]
-    pinned = _upper_tickers(state.get("competitor_tickers"))
-    allowed = set(harvested) | set(pinned)
-    allowed.discard(target)
+    discovered = state.get("discovered_peers")
+    has_discovered = isinstance(discovered, dict)
+    harvested: List[str] = []
+    for row in (discovered.get("candidates") if has_discovered else None) or []:
+        if isinstance(row, dict) and row.get("ticker"):
+            symbol = str(row["ticker"]).strip().upper()
+            if symbol:
+                harvested.append(symbol)
+        elif isinstance(row, str) and row.strip():
+            harvested.append(row.strip().upper())
     selection = dict(state.get("peer_selection") or {})
     if not selection:
         return None, []
+    mode = str(selection.get("mode") or "").strip().lower()
+    pinned = _upper_tickers(state.get("competitor_tickers"))
+    # Pinned runs trust operator-supplied competitor_tickers. On non-pinned runs,
+    # if a discovery harvest record is present (even with empty candidates),
+    # harvested candidates are the sole allowlist because competitive.py overwrites
+    # competitor_tickers with its picks. Only fall back to competitor_tickers when
+    # discovered_peers is absent (e.g., synthetic unit tests).
+    if mode == "pinned":
+        allowed = set(pinned)
+        enforce_empty = False
+    elif has_discovered:
+        allowed = set(harvested)
+        enforce_empty = True
+    else:
+        allowed = set(pinned)
+        enforce_empty = False
+    allowed.discard(target)
     selected = _upper_tickers(selection.get("selected"))
-    dropped = [symbol for symbol in selected if allowed and symbol not in allowed]
+    if enforce_empty or allowed:
+        dropped = [symbol for symbol in selected if symbol not in allowed]
+        kept = [symbol for symbol in selected if symbol in allowed]
+    else:
+        dropped = [symbol for symbol in selected if symbol == target]
+        kept = [symbol for symbol in selected if symbol != target]
     if not dropped:
         return None, []
-    kept = [symbol for symbol in selected if not allowed or symbol in allowed]
     updated = dict(selection)
     updated["selected"] = kept
     updated["auditor_clipped"] = dropped
@@ -248,17 +275,21 @@ def clip_peer_selection(
             for symbol in _upper_tickers(matrix.get("competitors"))
             if symbol in kept or symbol == target
         ]
-    return {"peer_selection": updated, "matrix": matrix_update}, findings
+    return {
+        "peer_selection": updated,
+        "matrix": matrix_update,
+        "competitor_tickers": kept,
+    }, findings
 
 
 def clip_qualitative_evidence(
     state: EquityResearchState,
 ) -> Tuple[Optional[List[Dict[str, str]]], List[Dict[str, Any]]]:
     evidence = list(state.get("qualitative_evidence") or [])
-    blob = _filing_blob(state).lower()
+    blob = " ".join(_filing_blob(state).split()).lower()
     if not evidence:
         return None, []
-    if not blob.strip():
+    if not blob:
         return None, [
             _finding(
                 "qualitative",
@@ -308,7 +339,7 @@ def _grounded_text(
     background: str,
 ) -> Optional[str]:
     cleaned = str(text or "").strip()
-    if not cleaned or cleaned.lower() in {"null", "none"}:
+    if not cleaned or cleaned.lower() in {"null", "none", "n/a"}:
         return None
     extra = novel_tickers(cleaned, allowed, background)
     if extra:
@@ -346,6 +377,12 @@ def align_memo_to_pack(memo: str, pack: Dict[str, Any]) -> Tuple[str, List[Dict[
             "MEMO_STREET_PT",
             "Street mean 12-month target",
         ),
+        (
+            _STREET_MEDIAN_PT_RE,
+            _fmt_usd((pack.get("street") or {}).get("target_median")),
+            "MEMO_STREET_PT",
+            "Street median 12-month target",
+        ),
     ]
     wacc = pack.get("wacc")
     if wacc is not None:
@@ -381,44 +418,47 @@ def align_memo_to_pack(memo: str, pack: Dict[str, Any]) -> Tuple[str, List[Dict[
 
     rating = str(pack.get("model_rating") or "").upper()
     if rating:
-        band = re.search(r"model band is \*\*([A-Za-z]+)\*\*", updated, re.IGNORECASE)
-        if band and band.group(1).upper() != rating:
-            updated = re.sub(
-                r"model band is \*\*[A-Za-z]+\*\*",
-                f"model band is **{rating}**",
-                updated,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            findings.append(
-                _finding(
-                    "writer",
-                    "MEMO_RATING",
-                    f"Replaced memo model band {band.group(1).upper()} with ledger {rating}.",
-                    corrected=True,
+        def _swap_band(match: re.Match[str]) -> str:
+            current = match.group(1)
+            if current.upper() != rating:
+                findings.append(
+                    _finding(
+                        "writer",
+                        "MEMO_RATING",
+                        f"Replaced memo model band {current.upper()} with ledger {rating}.",
+                        corrected=True,
+                    )
                 )
-            )
-        header = re.search(
-            r"\*\*Model-implied ([A-Za-z]+)\*\*",
+                return f"model band is **{rating}**"
+            return match.group(0)
+
+        updated = re.sub(
+            r"model band is \*\*([A-Za-z]+)\*\*",
+            _swap_band,
             updated,
-            re.IGNORECASE,
+            flags=re.IGNORECASE,
         )
-        if header and header.group(1).upper() != rating:
-            updated = re.sub(
-                r"\*\*Model-implied [A-Za-z]+\*\*",
-                f"**Model-implied {rating}**",
-                updated,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            findings.append(
-                _finding(
-                    "writer",
-                    "MEMO_HEADER_RATING",
-                    f"Replaced memo header rating {header.group(1).upper()} with ledger {rating}.",
-                    corrected=True,
+
+        def _swap_header(match: re.Match[str]) -> str:
+            current = match.group(1)
+            if current.upper() != rating:
+                findings.append(
+                    _finding(
+                        "writer",
+                        "MEMO_HEADER_RATING",
+                        f"Replaced memo header rating {current.upper()} with ledger {rating}.",
+                        corrected=True,
+                    )
                 )
-            )
+                return f"**Model-implied {rating}**"
+            return match.group(0)
+
+        updated = re.sub(
+            r"\*\*Model-implied ([A-Za-z]+)\*\*",
+            _swap_header,
+            updated,
+            flags=re.IGNORECASE,
+        )
     return updated, findings
 
 
@@ -715,6 +755,22 @@ def _patch_sidecar(
     sidecar.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 
+def _resolved_action(
+    llm_action: Any,
+    *,
+    has_correction: bool = False,
+    has_findings: bool = False,
+) -> str:
+    """Ensure Python findings/corrections escalate an LLM 'pass' to 'flag'/'correct'."""
+    raw = str(llm_action or "").strip().lower()
+    action = raw if raw in {"pass", "flag", "correct"} else "pass"
+    if has_correction:
+        return "correct"
+    if has_findings and action == "pass":
+        return "flag"
+    return action
+
+
 def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     """Audit each agent, the Python model, and the written memo; apply safe fixes."""
     ticker = str(state.get("ticker") or "").strip().upper()
@@ -723,18 +779,8 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     if not isinstance(pack, dict) or not pack.get("key_data"):
         pack = build_report_pack(dict(state))
         summary["report_pack"] = pack
-    allowed = allowed_tickers(state)
     filing = _filing_blob(state)
     web_blob = web_research_blob(state)
-    background = " ".join(
-        [
-            filing,
-            web_blob,
-            str(state.get("industry_outlook") or ""),
-            str(state.get("qualitative_analysis_summary") or ""),
-            " ".join(allowed),
-        ]
-    )
 
     python_findings: List[Dict[str, Any]] = []
     updates: Dict[str, Any] = {}
@@ -745,7 +791,18 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         updates["peer_selection"] = peer_fix["peer_selection"]
         if peer_fix.get("matrix") is not None:
             updates["peer_comparison_matrix"] = peer_fix["matrix"]
-        allowed = allowed_tickers({**dict(state), **updates})
+        if peer_fix.get("competitor_tickers") is not None:
+            updates["competitor_tickers"] = peer_fix["competitor_tickers"]
+    allowed = allowed_tickers({**dict(state), **updates})
+    background = " ".join(
+        [
+            filing,
+            web_blob,
+            str(state.get("industry_outlook") or ""),
+            str(state.get("qualitative_analysis_summary") or ""),
+            " ".join(allowed),
+        ]
+    )
 
     evidence_fix, evidence_findings = clip_qualitative_evidence(state)
     python_findings.extend(evidence_findings)
@@ -820,13 +877,19 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         selection["rationale"] = rationale
         updates["peer_selection"] = selection
         corrections.append("Replaced competitive peer rationale with auditor-grounded text.")
+    comp_issues = _issues(competitive, "competitive")
     agent_blocks["competitive"] = {
-        "action": competitive.get("action") or ("correct" if outlook or rationale or peer_findings else "pass"),
-        "findings": peer_findings + _issues(competitive, "competitive"),
+        "action": _resolved_action(
+            competitive.get("action"),
+            has_correction=bool(outlook or rationale or any(f.get("corrected") for f in peer_findings)),
+            has_findings=bool(peer_findings or comp_issues),
+        ),
+        "findings": peer_findings + comp_issues,
     }
 
     qualitative = _section(payload, "qualitative")
-    llm_findings.extend(_issues(qualitative, "qualitative"))
+    qual_issues = _issues(qualitative, "qualitative")
+    llm_findings.extend(qual_issues)
     summary_text = _grounded_text(
         qualitative.get("corrected_summary"),
         allowed=allowed,
@@ -837,13 +900,17 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         corrections.append("Replaced qualitative summary with auditor-grounded text.")
         memo_text = _replace_heading_block(memo_text, "## Company and industry", summary_text)
     agent_blocks["qualitative"] = {
-        "action": qualitative.get("action")
-        or ("correct" if summary_text or evidence_findings else "pass"),
-        "findings": evidence_findings + _issues(qualitative, "qualitative"),
+        "action": _resolved_action(
+            qualitative.get("action"),
+            has_correction=bool(summary_text or any(f.get("corrected") for f in evidence_findings)),
+            has_findings=bool(evidence_findings or qual_issues),
+        ),
+        "findings": evidence_findings + qual_issues,
     }
 
     industry_macro = _section(payload, "industry_macro")
-    llm_findings.extend(_issues(industry_macro, "industry_macro"))
+    macro_issues = _issues(industry_macro, "industry_macro")
+    llm_findings.extend(macro_issues)
     packet = dict(state.get("industry_macro_packet") or {})
     macro_ledger = "\n".join(
         part
@@ -863,12 +930,17 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         corrections.append("Replaced industry/macro narrative with auditor-grounded text.")
         memo_text = _replace_heading_block(memo_text, "### Industry outlook", macro_narrative)
     agent_blocks["industry_macro"] = {
-        "action": industry_macro.get("action") or ("correct" if macro_narrative else "pass"),
-        "findings": _issues(industry_macro, "industry_macro"),
+        "action": _resolved_action(
+            industry_macro.get("action"),
+            has_correction=bool(macro_narrative),
+            has_findings=bool(macro_issues),
+        ),
+        "findings": macro_issues,
     }
 
     company_section = _section(payload, "company_products")
-    llm_findings.extend(_issues(company_section, "company_products"))
+    company_issues = _issues(company_section, "company_products")
+    llm_findings.extend(company_issues)
     products_packet = dict(state.get("company_products_packet") or {})
     products_ledger = "\n".join(
         part
@@ -889,13 +961,17 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
             memo_text, "### Company products", products_narrative
         )
     agent_blocks["company_products"] = {
-        "action": company_section.get("action")
-        or ("correct" if products_narrative else "pass"),
-        "findings": _issues(company_section, "company_products"),
+        "action": _resolved_action(
+            company_section.get("action"),
+            has_correction=bool(products_narrative),
+            has_findings=bool(company_issues),
+        ),
+        "findings": company_issues,
     }
 
     operations_section = _section(payload, "operations")
-    llm_findings.extend(_issues(operations_section, "operations"))
+    ops_issues = _issues(operations_section, "operations")
+    llm_findings.extend(ops_issues)
     operations_packet = dict(
         updates.get("operations_packet") or state.get("operations_packet") or {}
     )
@@ -923,13 +999,17 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
             memo_text, "### Operations commentary", operations_narrative
         )
     agent_blocks["operations"] = {
-        "action": operations_section.get("action")
-        or ("correct" if operations_narrative else "pass"),
-        "findings": _issues(operations_section, "operations"),
+        "action": _resolved_action(
+            operations_section.get("action"),
+            has_correction=bool(operations_narrative),
+            has_findings=bool(ops_issues),
+        ),
+        "findings": ops_issues,
     }
 
     growth_section = _section(payload, "growth_path")
-    llm_findings.extend(_issues(growth_section, "growth_path"))
+    growth_issues = _issues(growth_section, "growth_path")
+    llm_findings.extend(growth_issues)
     growth_packet = dict(
         updates.get("growth_path_packet") or state.get("growth_path_packet") or {}
     )
@@ -956,13 +1036,17 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
             memo_text, "### Growth-path commentary", growth_narrative
         )
     agent_blocks["growth_path"] = {
-        "action": growth_section.get("action")
-        or ("correct" if growth_narrative else "pass"),
-        "findings": _issues(growth_section, "growth_path"),
+        "action": _resolved_action(
+            growth_section.get("action"),
+            has_correction=bool(growth_narrative),
+            has_findings=bool(growth_issues),
+        ),
+        "findings": growth_issues,
     }
 
     mix_section = _section(payload, "valuation_mix")
-    llm_findings.extend(_issues(mix_section, "valuation_mix"))
+    mix_issues = _issues(mix_section, "valuation_mix")
+    llm_findings.extend(mix_issues)
     mix_packet = dict(
         updates.get("valuation_mix_packet") or state.get("valuation_mix_packet") or {}
     )
@@ -991,9 +1075,12 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
             memo_text, "### Valuation-mix commentary", mix_narrative
         )
     agent_blocks["valuation_mix"] = {
-        "action": mix_section.get("action")
-        or ("correct" if mix_narrative else "pass"),
-        "findings": _issues(mix_section, "valuation_mix"),
+        "action": _resolved_action(
+            mix_section.get("action"),
+            has_correction=bool(mix_narrative),
+            has_findings=bool(mix_issues),
+        ),
+        "findings": mix_issues,
         "model_not_rewritten": True,
     }
 
@@ -1001,7 +1088,10 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     architect_findings = _issues(architect_section, "architect")
     llm_findings.extend(architect_findings)
     agent_blocks["architect"] = {
-        "action": architect_section.get("action") or "pass",
+        "action": _resolved_action(
+            architect_section.get("action"),
+            has_findings=bool(architect_findings),
+        ),
         "findings": architect_findings,
         "model_not_rewritten": True,
     }
@@ -1010,7 +1100,10 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     reviewer_findings = _issues(reviewer, "reviewer")
     llm_findings.extend(reviewer_findings)
     agent_blocks["reviewer"] = {
-        "action": reviewer.get("action") or "pass",
+        "action": _resolved_action(
+            reviewer.get("action"),
+            has_findings=bool(reviewer_findings),
+        ),
         "findings": reviewer_findings,
     }
 
@@ -1020,7 +1113,10 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     )
     llm_findings.extend(assumption_auditor_findings)
     agent_blocks["assumption_auditor"] = {
-        "action": assumption_auditor_section.get("action") or "pass",
+        "action": _resolved_action(
+            assumption_auditor_section.get("action"),
+            has_findings=bool(assumption_auditor_findings),
+        ),
         "findings": assumption_auditor_findings,
         "model_not_rewritten": True,
     }
@@ -1029,13 +1125,17 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
     quant_llm = _issues(quant, "quant")
     llm_findings.extend(quant_llm)
     agent_blocks["quant"] = {
-        "action": quant.get("action") or ("flag" if model_findings else "pass"),
+        "action": _resolved_action(
+            quant.get("action"),
+            has_findings=bool(model_findings or quant_llm),
+        ),
         "findings": model_findings + quant_llm,
         "model_not_rewritten": True,
     }
 
     writer = _section(payload, "writer")
-    llm_findings.extend(_issues(writer, "writer"))
+    writer_issues = _issues(writer, "writer")
+    llm_findings.extend(writer_issues)
     writer_qual = _grounded_text(
         writer.get("corrected_qualitative_narrative"),
         allowed=allowed,
@@ -1071,16 +1171,16 @@ def independent_auditor_node(state: EquityResearchState) -> Dict[str, Any]:
         )
         corrections.append("Rewrote thesis why-paragraph against ledger evidence.")
     writer_rewrote = bool(writer_qual or writer_outlook or writer_desk or writer_thesis)
+    writer_python = [item for item in python_findings if item["agent"] == "writer"]
     agent_blocks["writer"] = {
-        "action": writer.get("action")
-        or (
-            "correct"
-            if writer_rewrote
-            or any(item.get("corrected") for item in python_findings if item["agent"] == "writer")
-            else "pass"
+        "action": _resolved_action(
+            writer.get("action"),
+            has_correction=bool(
+                writer_rewrote or any(item.get("corrected") for item in writer_python)
+            ),
+            has_findings=bool(writer_python or writer_issues),
         ),
-        "findings": [item for item in python_findings if item["agent"] == "writer"]
-        + _issues(writer, "writer"),
+        "findings": writer_python + writer_issues,
     }
 
     python_corrections = [

@@ -39,22 +39,34 @@ def normalize_url(url: Optional[str]) -> str:
         return ""
     if raw.lower().startswith("www."):
         raw = "https://" + raw
-    parsed = urlparse(raw)
-    if not parsed.scheme or not parsed.netloc:
-        return raw.rstrip("/").split("#")[0]
-    host = parsed.netloc.lower()
+    try:
+        parsed = urlparse(raw)
+        netloc = parsed.netloc
+        scheme = parsed.scheme
+        path_raw = parsed.path
+        query_raw = parsed.query
+    except ValueError:
+        return raw.split("#", 1)[0].rstrip("/")
+    if not scheme or not netloc:
+        return raw.split("#", 1)[0].rstrip("/")
+    host = netloc.lower()
     if host.startswith("www."):
         host = host[4:]
-    path = parsed.path.rstrip("/")
-    query = f"?{parsed.query}" if parsed.query else ""
-    return f"{parsed.scheme.lower()}://{host}{path}{query}"
+    path = path_raw.rstrip("/")
+    query = f"?{query_raw}" if query_raw else ""
+    return f"{scheme.lower()}://{host}{path}{query}"
 
 
 def hostname_of(url: Optional[str]) -> str:
     raw = str(url or "").strip()
+    if not raw:
+        return ""
     if raw.lower().startswith("www."):
         raw = "https://" + raw
-    host = (urlparse(raw).hostname or "").lower()
+    try:
+        host = (urlparse(raw).hostname or "").lower()
+    except ValueError:
+        return ""
     if host.startswith("www."):
         host = host[4:]
     return host

@@ -188,11 +188,11 @@ def perform_3stage_dcf_valuation(
     high_growth_years = int(high_growth_years)
     transition_years = int(transition_years)
 
-    if initial_wacc <= -1 or mature_wacc <= -1:
-        raise ValueError("WACC must exceed -100%.")
+    if initial_wacc <= 0 or mature_wacc <= 0:
+        raise ValueError("WACC must be positive.")
     if mature_wacc <= terminal_growth:
         raise ValueError("Terminal WACC must exceed terminal growth.")
-    if mature_wacc - terminal_growth < 0.01:
+    if mature_wacc - terminal_growth < 0.01 - 1e-12:
         raise ValueError("Terminal WACC-growth spread must be at least 1%.")
     if shares <= 0:
         raise ValueError("Shares outstanding must be positive.")

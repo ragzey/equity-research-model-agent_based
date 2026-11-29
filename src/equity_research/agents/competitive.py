@@ -146,7 +146,13 @@ def _llm_peer_picks(
         timeout=60,
         required=True,
     ) or {}
-    selected = apply_named_picks(candidates, payload.get("selected") or [])
+    raw_selected = payload.get("selected")
+    if isinstance(raw_selected, str):
+        raw_selected = [raw_selected]
+    elif not isinstance(raw_selected, list):
+        raw_selected = []
+    eligible = ranked.get("ranked") or []
+    selected = apply_named_picks(eligible, raw_selected)
     if not selected:
         if payload and not (ranked.get("selected") or []):
             rationale_empty = str(

@@ -41,6 +41,7 @@ def post_quant_reviewer_node(state: EquityResearchState) -> Dict[str, Any]:
         "terminal_growth": dcf.get("terminal_growth_rate_applied"),
     }
     missing = [name for name, value in required.items() if value is None]
+    nonfinite: List[str] = []
     if missing:
         findings.append(
             _finding(
@@ -51,11 +52,14 @@ def post_quant_reviewer_node(state: EquityResearchState) -> Dict[str, Any]:
             )
         )
     else:
-        nonfinite = [
-            name
-            for name, value in required.items()
-            if not math.isfinite(float(value))
-        ]
+        for name, value in required.items():
+            try:
+                num = float(value)
+            except (TypeError, ValueError):
+                nonfinite.append(name)
+                continue
+            if not math.isfinite(num):
+                nonfinite.append(name)
         if nonfinite:
             findings.append(
                 _finding(
@@ -66,10 +70,10 @@ def post_quant_reviewer_node(state: EquityResearchState) -> Dict[str, Any]:
                 )
             )
 
-    if not missing:
+    if not missing and not nonfinite:
         terminal_wacc = float(required["terminal_wacc"])
         terminal_growth = float(required["terminal_growth"])
-        if terminal_wacc - terminal_growth < 0.01:
+        if terminal_wacc - terminal_growth < 0.01 - 1e-12:
             findings.append(
                 _finding(
                     "error",
@@ -80,21 +84,50 @@ def post_quant_reviewer_node(state: EquityResearchState) -> Dict[str, Any]:
 
         enterprise_value = float(required["enterprise_value"])
         equity_value = float(required["equity_value"])
-        cash = float(inputs.get("cash_and_equivalents") or 0.0)
-        debt = float(inputs.get("total_debt") or 0.0)
-        shares = float(inputs.get("shares_outstanding") or 0.0)
-        expected_equity = enterprise_value + cash - debt
-        tolerance = max(abs(expected_equity), 1.0) * 1e-8
-        if abs(equity_value - expected_equity) > tolerance:
+        raw_cash = inputs.get("cash_and_equivalents")
+        raw_debt = inputs.get("total_debt")
+        raw_shares = inputs.get("shares_outstanding")
+        try:
+            cash = 0.0 if raw_cash is None else float(raw_cash)
+            debt = 0.0 if raw_debt is None else float(raw_debt)
+        except (TypeError, ValueError):
+            cash = float("nan")
+            debt = float("nan")
+        if not (math.isfinite(cash) and math.isfinite(debt)):
             findings.append(
                 _finding(
                     "error",
-                    "EQUITY_BRIDGE_MISMATCH",
-                    "Enterprise-to-equity value bridge does not reconcile.",
+                    "NONFINITE_BRIDGE_INPUTS",
+                    "Cash or total debt input is non-finite.",
                     retryable=True,
                 )
             )
-        if shares > 0:
+        else:
+            expected_equity = enterprise_value + cash - debt
+            tolerance = max(abs(expected_equity), 1.0) * 1e-8
+            if abs(equity_value - expected_equity) > tolerance:
+                findings.append(
+                    _finding(
+                        "error",
+                        "EQUITY_BRIDGE_MISMATCH",
+                        "Enterprise-to-equity value bridge does not reconcile.",
+                        retryable=True,
+                    )
+                )
+        try:
+            shares = float(raw_shares) if raw_shares is not None else float("nan")
+        except (TypeError, ValueError):
+            shares = float("nan")
+        if not math.isfinite(shares) or shares <= 0:
+            findings.append(
+                _finding(
+                    "error",
+                    "INVALID_SHARES",
+                    "Positive finite shares outstanding are required to verify per-share value.",
+                    retryable=True,
+                )
+            )
+        else:
             expected_per_share = equity_value / shares
             if abs(float(required["intrinsic_value_per_share"]) - expected_per_share) > max(
                 abs(expected_per_share), 1.0

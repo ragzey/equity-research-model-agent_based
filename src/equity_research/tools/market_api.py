@@ -86,7 +86,10 @@ def _first_frame(company: Any, names: Tuple[str, ...]) -> Any:
             continue
         if callable(frame):
             try:
-                frame = frame()
+                try:
+                    frame = frame(pretty=True)
+                except TypeError:
+                    frame = frame()
             except Exception:
                 logger.exception("Yahoo getter %s failed", name)
                 continue
@@ -111,7 +114,10 @@ def _first_frame(company: Any, names: Tuple[str, ...]) -> Any:
         if not callable(getter):
             continue
         try:
-            frame = getter()
+            try:
+                frame = getter(pretty=True)
+            except TypeError:
+                frame = getter()
         except Exception:
             logger.exception("Yahoo %s failed", getter_name)
             continue
@@ -120,8 +126,16 @@ def _first_frame(company: Any, names: Tuple[str, ...]) -> Any:
     return None
 
 
-def _fast_info_map(company: Any) -> Dict[str, Any]:
-    fast = getattr(company, "fast_info", None)
+def _fast_info_map(
+    company: Any,
+    needed_keys: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    if needed_keys is not None and not needed_keys:
+        return {}
+    try:
+        fast = getattr(company, "fast_info", None)
+    except Exception:
+        return {}
     if fast is None:
         return {}
     mapping = (
@@ -136,11 +150,18 @@ def _fast_info_map(company: Any) -> Dict[str, Any]:
     )
     info: Dict[str, Any] = {}
     for src, dest in mapping:
+        if needed_keys is not None and dest not in needed_keys:
+            continue
+        if dest in info:
+            continue
         value = None
         try:
             value = fast[src]
         except Exception:
-            value = getattr(fast, src, None)
+            try:
+                value = getattr(fast, src, None)
+            except Exception:
+                value = None
         if value is None:
             continue
         try:
@@ -159,6 +180,19 @@ def _fast_info_map(company: Any) -> Dict[str, Any]:
     return info
 
 
+def _missing_quote_field(info: Dict[str, Any], key: str) -> bool:
+    existing = info.get(key)
+    if existing is None or existing == "":
+        return True
+    if key in {"currentPrice", "regularMarketPrice", "marketCap", "sharesOutstanding"}:
+        try:
+            num = float(existing)
+            return num != num or num in (float("inf"), float("-inf")) or num <= 0
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
 def _yahoo_quote_info(company: Any) -> Dict[str, Any]:
     info: Dict[str, Any] = {}
     try:
@@ -167,13 +201,27 @@ def _yahoo_quote_info(company: Any) -> Dict[str, Any]:
             info.update(raw)
     except Exception:
         logger.exception("Yahoo .info unavailable")
-    for key, value in _fast_info_map(company).items():
+    needed = {
+        key
+        for key in (
+            "currentPrice",
+            "regularMarketPrice",
+            "marketCap",
+            "sharesOutstanding",
+            "currency",
+        )
+        if _missing_quote_field(info, key)
+    }
+    if not _missing_quote_field(info, "currentPrice"):
+        needed.discard("regularMarketPrice")
+    elif not _missing_quote_field(info, "regularMarketPrice"):
+        needed.discard("currentPrice")
+    for key, value in _fast_info_map(company, needed_keys=needed).items():
         if value is None:
             continue
-        existing = info.get(key)
-        if existing is None or (isinstance(existing, (int, float)) and existing <= 0):
+        if _missing_quote_field(info, key):
             info[key] = value
-    if not info.get("currentPrice") and info.get("regularMarketPrice"):
+    if _missing_quote_field(info, "currentPrice") and not _missing_quote_field(info, "regularMarketPrice"):
         info["currentPrice"] = info["regularMarketPrice"]
     return info
 
@@ -217,8 +265,9 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
     from .sec_api import resolve_listed_symbol
     from .sec_facts import fetch_companyfacts_statements
 
-    clean_ticker = ticker.strip().upper()
-    listed = resolve_listed_symbol(clean_ticker) or clean_ticker
+    raw_ticker = str(ticker or "").strip()
+    clean_ticker = raw_ticker.upper()
+    listed = resolve_listed_symbol(raw_ticker) or clean_ticker
     cached = cache_get("yahoo_statements", listed, TTL_STATEMENTS)
     ttm_cached = cached.get("ttm_financials") if isinstance(cached, dict) else None
     ttm_has_schema = (
@@ -226,11 +275,17 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
         or not isinstance(ttm_cached.get("income_anchor"), dict)
         or "diluted_shares" in ttm_cached["income_anchor"]
     )
+    sec_schema_ok = (
+        not isinstance(cached, dict)
+        or cached.get("statement_source") != "sec_companyfacts"
+        or int(cached.get("sec_schema_version") or 1) >= 4
+    )
     if (
         isinstance(cached, dict)
         and cached.get("income_statement")
         and "ttm_financials" in cached
         and ttm_has_schema
+        and sec_schema_ok
     ):
         logger.info(
             "Using cached financial statements for %s (%s)",
@@ -287,6 +342,7 @@ def fetch_financial_statements(ticker: str) -> Optional[Dict[str, Any]]:
                 "info": info,
                 "resolved_ticker": listed,
                 "statement_source": "sec_companyfacts",
+                "sec_schema_version": int(sec_payload.get("schema_version") or 4),
             }
             logger.info("Using SEC companyfacts statements for %s", listed)
         elif _has_core_statements(yahoo_payload):

@@ -75,6 +75,11 @@ _SHARE_UNIT_KEYS = ("USD/shares", "USD/share", "pure")
 _SHARE_COUNT_UNIT_KEYS = ("shares", "SHARES")
 
 
+_INCLUSIVE_LT_DEBT_CONCEPTS = frozenset({"LongTermDebt"})
+_CURRENT_LT_DEBT_CONCEPTS = frozenset({"LongTermDebtCurrent"})
+_BALANCE_DATE_MAX_DRIFT_DAYS = 35
+
+
 def _parse_iso_date(value: Any) -> Optional[date]:
     text = str(value or "").strip()
     if len(text) >= 10:
@@ -85,12 +90,13 @@ def _parse_iso_date(value: Any) -> Optional[date]:
     return None
 
 
-def _annual_points(
+def _annual_points_dated(
     fact: Any,
     unit_keys: Sequence[str] = _USD_UNIT_KEYS,
     *,
     is_flow: bool = False,
-) -> Dict[int, float]:
+    target_end_dates: Optional[Dict[int, date]] = None,
+) -> Dict[int, Tuple[Optional[date], float]]:
     if not isinstance(fact, dict):
         return {}
     units = fact.get("units") if isinstance(fact.get("units"), dict) else {}
@@ -99,7 +105,7 @@ def _annual_points(
         payload = units.get(key)
         if isinstance(payload, list):
             rows.extend(item for item in payload if isinstance(item, dict))
-    by_fy: Dict[int, Tuple[str, str, float]] = {}
+    by_fy: Dict[int, Tuple[Tuple[int, str, str], Optional[date], float]] = {}
     for row in rows:
         form = str(row.get("form") or "")
         if form not in {"10-K", "10-K/A"}:
@@ -116,9 +122,6 @@ def _annual_points(
                 span_days = (end_dt - start_dt).days
                 if span_days < 330 or span_days > 400:
                     continue
-        else:
-            if any(q in frame for q in ("Q1", "Q2", "Q3")):
-                continue
         try:
             value = float(row.get("val"))
             if end_dt is not None:
@@ -130,12 +133,72 @@ def _annual_points(
             continue
         if value != value or value in (float("inf"), float("-inf")):
             continue
+        proximity_rank = 0
+        if not is_flow and target_end_dates and fy in target_end_dates and end_dt is not None:
+            expected_end = target_end_dates[fy]
+            drift = abs((end_dt - expected_end).days)
+            if drift > _BALANCE_DATE_MAX_DRIFT_DAYS:
+                continue
+            proximity_rank = -drift
         end_str = end_dt.isoformat() if end_dt is not None else ""
         filed = str(row.get("filed") or "")
+        sort_key = (proximity_rank, end_str, filed)
         previous = by_fy.get(fy)
-        if previous is None or (end_str, filed) >= (previous[0], previous[1]):
-            by_fy[fy] = (end_str, filed, value)
-    return {fy: triple[2] for fy, triple in by_fy.items()}
+        if previous is None or sort_key >= previous[0]:
+            by_fy[fy] = (sort_key, end_dt, value)
+    return {fy: (entry[1], entry[2]) for fy, entry in by_fy.items()}
+
+
+def _annual_points(
+    fact: Any,
+    unit_keys: Sequence[str] = _USD_UNIT_KEYS,
+    *,
+    is_flow: bool = False,
+    target_end_dates: Optional[Dict[int, date]] = None,
+) -> Dict[int, float]:
+    dated = _annual_points_dated(
+        fact,
+        unit_keys=unit_keys,
+        is_flow=is_flow,
+        target_end_dates=target_end_dates,
+    )
+    return {fy: pair[1] for fy, pair in dated.items()}
+
+
+def _best_series_dated(
+    gaap: Dict[str, Any],
+    names: Sequence[str],
+    unit_keys: Sequence[str] = _USD_UNIT_KEYS,
+    *,
+    is_flow: bool = False,
+    target_years: Optional[Sequence[int]] = None,
+    target_end_dates: Optional[Dict[int, date]] = None,
+) -> Tuple[Optional[str], Dict[int, Tuple[Optional[date], float]]]:
+    best_name: Optional[str] = None
+    best: Dict[int, Tuple[Optional[date], float]] = {}
+    best_rank: Tuple[int, int] = (-1, -1)
+    target_set = set(target_years) if target_years else None
+    for name in names:
+        series = _annual_points_dated(
+            gaap.get(name),
+            unit_keys=unit_keys,
+            is_flow=is_flow,
+            target_end_dates=target_end_dates,
+        )
+        if not series:
+            continue
+        if target_set is not None:
+            overlap = [fy for fy in series if fy in target_set]
+            if not overlap:
+                continue
+            rank = (max(overlap), len(overlap))
+        else:
+            rank = (max(series.keys()), len(series))
+        if rank > best_rank:
+            best_name = name
+            best = series
+            best_rank = rank
+    return best_name, best
 
 
 def _best_series(
@@ -144,22 +207,31 @@ def _best_series(
     unit_keys: Sequence[str] = _USD_UNIT_KEYS,
     *,
     is_flow: bool = False,
+    target_years: Optional[Sequence[int]] = None,
+    target_end_dates: Optional[Dict[int, date]] = None,
 ) -> Dict[int, float]:
-    best: Dict[int, float] = {}
-    best_rank: Tuple[int, int] = (-1, -1)
-    for name in names:
-        series = _annual_points(gaap.get(name), unit_keys=unit_keys, is_flow=is_flow)
-        if not series:
-            continue
-        rank = (max(series.keys()), len(series))
-        if rank > best_rank:
-            best = series
-            best_rank = rank
-    return best
+    _name, dated = _best_series_dated(
+        gaap,
+        names,
+        unit_keys=unit_keys,
+        is_flow=is_flow,
+        target_years=target_years,
+        target_end_dates=target_end_dates,
+    )
+    return {fy: pair[1] for fy, pair in dated.items()}
 
 
-def _to_period_map(series: Dict[int, float], years: Iterable[int]) -> Dict[date, float]:
-    return {date(int(year), 12, 31): series[year] for year in years if year in series}
+def _to_period_map(
+    series: Dict[int, float],
+    years: Iterable[int],
+    fy_end_dates: Optional[Dict[int, date]] = None,
+) -> Dict[date, float]:
+    dates = fy_end_dates or {}
+    return {
+        dates.get(int(year), date(int(year), 12, 31)): series[year]
+        for year in years
+        if year in series
+    }
 
 
 def _statement_from_concepts(
@@ -169,25 +241,53 @@ def _statement_from_concepts(
     unit_keys: Sequence[str] = _USD_UNIT_KEYS,
     *,
     is_flow: bool = False,
+    fy_end_dates: Optional[Dict[int, date]] = None,
+    target_end_dates: Optional[Dict[int, date]] = None,
+    selected_concepts: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Dict[date, float]]:
     statement: Dict[str, Dict[date, float]] = {}
     for label, names in concepts.items():
-        series = _best_series(gaap, names, unit_keys=unit_keys, is_flow=is_flow)
-        mapped = _to_period_map(series, years)
+        chosen_name, dated = _best_series_dated(
+            gaap,
+            names,
+            unit_keys=unit_keys,
+            is_flow=is_flow,
+            target_years=years,
+            target_end_dates=target_end_dates,
+        )
+        series = {fy: pair[1] for fy, pair in dated.items()}
+        mapped = _to_period_map(series, years, fy_end_dates=fy_end_dates)
         if mapped:
             statement[label] = mapped
+            if selected_concepts is not None and chosen_name:
+                selected_concepts[label] = chosen_name
     return statement
 
 
-def _merge_debt(balance: Dict[str, Dict[date, float]]) -> None:
+def _merge_debt(
+    balance: Dict[str, Dict[date, float]],
+    selected_concepts: Optional[Dict[str, str]] = None,
+) -> None:
     current = balance.get("Current Debt") or {}
     long_term = balance.get("Long Term Debt") or {}
     periods = set(current) | set(long_term)
     if not periods:
         return
+    concepts = selected_concepts or {}
+    # In US-GAAP XBRL (ASC 470), `LongTermDebt` already includes `LongTermDebtCurrent`,
+    # whereas `LongTermDebtNoncurrent` excludes it. Avoid double-counting current maturities.
+    overlaps_current = (
+        concepts.get("Long Term Debt") in _INCLUSIVE_LT_DEBT_CONCEPTS
+        and concepts.get("Current Debt") in _CURRENT_LT_DEBT_CONCEPTS
+    )
     total: Dict[date, float] = {}
     for period in periods:
-        total[period] = float(current.get(period) or 0.0) + float(long_term.get(period) or 0.0)
+        cur_val = float(current.get(period) or 0.0)
+        lt_val = float(long_term.get(period) or 0.0)
+        if overlaps_current and period in long_term:
+            total[period] = max(lt_val, cur_val)
+        else:
+            total[period] = cur_val + lt_val
     balance["Total Debt"] = total
 
 
@@ -199,21 +299,48 @@ def statements_from_companyfacts(payload: Dict[str, Any]) -> Optional[Dict[str, 
     gaap = facts.get("us-gaap") if isinstance(facts.get("us-gaap"), dict) else {}
     if not gaap:
         return None
-    revenue = _best_series(gaap, INCOME_CONCEPTS["Total Revenue"], is_flow=True)
-    ebit = _best_series(gaap, INCOME_CONCEPTS["Operating Income"], is_flow=True)
-    years = sorted(set(revenue) & set(ebit))[-4:]
+    _rev_name, revenue_dated = _best_series_dated(
+        gaap, INCOME_CONCEPTS["Total Revenue"], is_flow=True
+    )
+    _ebit_name, ebit_dated = _best_series_dated(
+        gaap, INCOME_CONCEPTS["Operating Income"], is_flow=True
+    )
+    years = sorted(set(revenue_dated) & set(ebit_dated))[-4:]
     if len(years) < 1:
-        years = sorted(revenue)[-4:]
+        years = sorted(revenue_dated)[-4:]
     if not years:
         return None
-    income = _statement_from_concepts(gaap, INCOME_CONCEPTS, years, is_flow=True)
+
+    # Preserve real fiscal year-end dates from the income statement (e.g. Sep 28 for AAPL,
+    # Jun 30 for MSFT, Jan 26 for NVDA) rather than fabricating YYYY-12-31.
+    observed_end_dates: Dict[int, date] = {}
+    fy_end_dates: Dict[int, date] = {}
+    for fy in years:
+        dt = (
+            (revenue_dated.get(fy) or (None, 0.0))[0]
+            or (ebit_dated.get(fy) or (None, 0.0))[0]
+        )
+        if dt is not None:
+            observed_end_dates[fy] = dt
+            fy_end_dates[fy] = dt
+        else:
+            fy_end_dates[fy] = date(int(fy), 12, 31)
+
+    income = _statement_from_concepts(
+        gaap,
+        INCOME_CONCEPTS,
+        years,
+        is_flow=True,
+        fy_end_dates=fy_end_dates,
+    )
     eps = _best_series(
         gaap,
         EPS_CONCEPTS,
         unit_keys=_SHARE_UNIT_KEYS,
         is_flow=True,
+        target_years=years,
     )
-    mapped_eps = _to_period_map(eps, years)
+    mapped_eps = _to_period_map(eps, years, fy_end_dates=fy_end_dates)
     if mapped_eps:
         income["Diluted EPS"] = mapped_eps
     diluted_shares = _best_series(
@@ -221,15 +348,31 @@ def statements_from_companyfacts(payload: Dict[str, Any]) -> Optional[Dict[str, 
         ("WeightedAverageNumberOfDilutedSharesOutstanding",),
         unit_keys=_SHARE_COUNT_UNIT_KEYS,
         is_flow=True,
+        target_years=years,
     )
-    mapped_shares = _to_period_map(diluted_shares, years)
+    mapped_shares = _to_period_map(diluted_shares, years, fy_end_dates=fy_end_dates)
     if mapped_shares:
         income["Diluted Average Shares"] = mapped_shares
     if "Total Revenue" not in income:
         return None
-    balance = _statement_from_concepts(gaap, BALANCE_CONCEPTS, years, is_flow=False)
-    _merge_debt(balance)
-    cash_flow = _statement_from_concepts(gaap, CASHFLOW_CONCEPTS, years, is_flow=True)
+    balance_concepts_used: Dict[str, str] = {}
+    balance = _statement_from_concepts(
+        gaap,
+        BALANCE_CONCEPTS,
+        years,
+        is_flow=False,
+        fy_end_dates=fy_end_dates,
+        target_end_dates=observed_end_dates or None,
+        selected_concepts=balance_concepts_used,
+    )
+    _merge_debt(balance, selected_concepts=balance_concepts_used)
+    cash_flow = _statement_from_concepts(
+        gaap,
+        CASHFLOW_CONCEPTS,
+        years,
+        is_flow=True,
+        fy_end_dates=fy_end_dates,
+    )
     if not balance:
         return None
     return {
@@ -238,7 +381,7 @@ def statements_from_companyfacts(payload: Dict[str, Any]) -> Optional[Dict[str, 
         "cash_flow_statement": cash_flow,
         "statement_source": "sec_companyfacts",
         "fiscal_years": years,
-        "schema_version": 3,
+        "schema_version": 4,
     }
 
 
@@ -252,7 +395,7 @@ def fetch_companyfacts_statements(ticker: str) -> Optional[Dict[str, Any]]:
     if (
         isinstance(cached, dict)
         and cached.get("income_statement")
-        and int(cached.get("schema_version") or 1) >= 3
+        and int(cached.get("schema_version") or 1) >= 4
     ):
         logger.info("Using cached SEC companyfacts statements for CIK %s", cik)
         return cached

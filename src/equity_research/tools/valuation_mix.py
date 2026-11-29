@@ -67,7 +67,8 @@ def _industry_of(ticker: str, state: Dict[str, Any]) -> str:
     matrix = state.get("peer_comparison_matrix") or {}
     metrics = (matrix.get("metrics") or {}).get(ticker) or {}
     meta = (state.get("peer_metadata") or {}).get(ticker) or {}
-    market = state.get("market_info") or {}
+    target = str(state.get("ticker") or "").strip().upper()
+    market = (state.get("market_info") or {}) if ticker.strip().upper() == target else {}
     return _norm_industry(
         metrics.get("industry") or meta.get("industry") or market.get("industry")
     )
@@ -77,7 +78,8 @@ def _sector_of(ticker: str, state: Dict[str, Any]) -> str:
     matrix = state.get("peer_comparison_matrix") or {}
     metrics = (matrix.get("metrics") or {}).get(ticker) or {}
     meta = (state.get("peer_metadata") or {}).get(ticker) or {}
-    market = state.get("market_info") or {}
+    target = str(state.get("ticker") or "").strip().upper()
+    market = (state.get("market_info") or {}) if ticker.strip().upper() == target else {}
     return _norm_industry(
         metrics.get("sector") or meta.get("sector") or market.get("sector")
     )
@@ -166,11 +168,15 @@ def mix_metrics(state: Dict[str, Any]) -> Dict[str, Any]:
         "target_ebitda": ebitda,
         "category_growth": _view(industry.get("category_growth")),
         "cycle": _view(industry.get("cycle")),
-        "demand_inflection": str(
-            (industry.get("demand_inflection") or {}).get("direction")
-            or (industry.get("demand_inflection") or {}).get("view")
-            or ""
-        ).strip().lower(),
+        "demand_inflection": (
+            str(
+                inflection_block.get("direction")
+                or inflection_block.get("view")
+                or ""
+            ).strip().lower()
+            if isinstance((inflection_block := industry.get("demand_inflection")), dict)
+            else str(inflection_block or "").strip().lower()
+        ),
         "scale_view": _view(growth_path.get("scale_view")),
     }
 
@@ -400,10 +406,11 @@ def overlay_ledger_valuation_mix(
     updated["relative_role"] = filled["relative_role"]
 
     allowed = set(filled["allowed"])
-    llm_label = _view(packet.get("mix_view") if packet else None)
+    raw_mix = packet.get("mix_view") if isinstance(packet, dict) else None
+    llm_label = _view(raw_mix)
     if filled["applicable"] and llm_label in allowed:
         dcf_w, rel_w = mix_weights_for_label(llm_label)
-        evidence = str((packet.get("mix_view") or {}).get("evidence") or "").strip()
+        evidence = str(raw_mix.get("evidence") or "").strip() if isinstance(raw_mix, dict) else ""
         if not evidence:
             evidence = str(filled["mix_view"].get("evidence") or "")
         updated["mix_view"] = _block(

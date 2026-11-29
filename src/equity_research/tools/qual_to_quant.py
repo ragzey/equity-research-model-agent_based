@@ -122,7 +122,9 @@ def analyze_competitive_moat(
             "so terminal margin was not pulled down to today's profitability."
         )
     logger.info(rationale)
-    return round(adjusted, 4), rationale
+    if adjusted <= default + 1e-12:
+        return default, rationale
+    return max(default, round(adjusted, 4)), rationale
 
 
 def assess_qualitative_risks(

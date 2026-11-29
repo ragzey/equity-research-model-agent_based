@@ -30,10 +30,10 @@ def _api_key() -> str:
 
 
 def _finnhub_get(path: str, params: Dict[str, Any]) -> Any:
-    params = {**params, "token": _api_key()}
     response = requests.get(
         f"{FINNHUB_BASE_URL}{path}",
-        params=params,
+        params=dict(params),
+        headers={"X-Finnhub-Token": _api_key()},
         timeout=REQUEST_TIMEOUT,
     )
     response.raise_for_status()
@@ -161,9 +161,18 @@ def get_outstanding_bonds_for_ticker(target_bonds: List[str]) -> Optional[List[D
             if not isinstance(profile, dict):
                 continue
             maturity_years = _years_to_maturity(profile.get("maturityDate"))
+            if maturity_years is None:
+                logger.warning(
+                    "Skipping ISIN %s (missing or past maturity date: %s).",
+                    isin,
+                    profile.get("maturityDate"),
+                )
+                cache_set("trace_quote", isin, {"skip": True})
+                continue
+
             ytm, tick_had_error = _latest_trace_yield(isin)
 
-            if maturity_years is None or ytm is None:
+            if ytm is None:
                 logger.warning(
                     "Skipping ISIN %s (maturity=%s, ytm=%s).",
                     isin,

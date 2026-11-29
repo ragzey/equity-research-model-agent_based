@@ -18,8 +18,11 @@ def synthesize_industry_outlook(
     filing_excerpt: Optional[str] = None,
 ) -> str:
     """LLM industry outlook grounded in the supplied peer metrics and 10-K excerpt."""
-    competitors: List[str] = matrix.get("competitors", [])
-    metrics_json = json.dumps(matrix.get("metrics", {}), indent=2, default=str)
+    safe_matrix = matrix if isinstance(matrix, dict) else {}
+    competitors: List[str] = [
+        str(item) for item in (safe_matrix.get("competitors") or []) if item
+    ]
+    metrics_json = json.dumps(safe_matrix.get("metrics") or {}, indent=2, default=str)
     filing_snippet = (filing_excerpt or "")[:4000]
 
     system_prompt = (

@@ -428,6 +428,7 @@ def _assumption_rows(
             "value": str(applied["high_growth_years"]) if applied.get("high_growth_years") is not None else "N/A",
             "justification": str(
                 rationales.get("high_growth_horizon")
+                or rationales.get("high_growth_years")
                 or "Lifecycle default for the classified firm type."
             )
             + _desk_note(decisions, "high_growth_years"),
@@ -661,6 +662,12 @@ def _key_data_rows(pack: Dict[str, Any]) -> List[Dict[str, str]]:
         if _finite(low) is not None and _finite(high) is not None
         else "N/A"
     )
+    street = pack.get("street") or {}
+    street_pt_value = street.get("target_mean")
+    street_pt_label = "Street mean 12-month PT"
+    if street_pt_value is None and street.get("target_median") is not None:
+        street_pt_value = street.get("target_median")
+        street_pt_label = "Street median 12-month PT"
     return [
         {"label": "Model rating", "value": pack.get("model_rating") or "Withheld"},
         {"label": "12-month price target", "value": _fmt_usd(pack.get("price_target_12m"))},
@@ -707,8 +714,8 @@ def _key_data_rows(pack: Dict[str, Any]) -> List[Dict[str, str]]:
         {"label": "Peer median EV/EBITDA", "value": _fmt_multiple(pack.get("peer_median_ev_ebitda"))},
         {"label": "Year-1 model EPS", "value": _fmt_usd(pack.get("year1_eps"))},
         {
-            "label": "Street mean 12-month PT",
-            "value": _fmt_usd((pack.get("street") or {}).get("target_mean")),
+            "label": street_pt_label,
+            "value": _fmt_usd(street_pt_value),
         },
         {
             "label": "Street forward EPS",
@@ -740,6 +747,14 @@ def _key_data_rows(pack: Dict[str, Any]) -> List[Dict[str, str]]:
     ]
 
 
+def _first_finite(*values: Any) -> Optional[float]:
+    for value in values:
+        number = _finite(value)
+        if number is not None:
+            return number
+    return None
+
+
 def build_report_pack(state: Dict[str, Any]) -> Dict[str, Any]:
     """Assemble cover numbers, valuation points, and the assumption register."""
     identity = _identity(state)
@@ -756,30 +771,36 @@ def build_report_pack(state: Dict[str, Any]) -> Dict[str, Any]:
     verified = bool(state.get("is_math_verified"))
     raw_dcf = _finite(state.get("calculated_dcf_value"))
     dcf_value = _floor_zero(raw_dcf)
-    share_price = _finite(
-        inputs.get("share_price")
-        if inputs.get("share_price") is not None
-        else (info.get("currentPrice") or info.get("regularMarketPrice"))
+    share_price = _first_finite(
+        inputs.get("share_price"),
+        info.get("currentPrice"),
+        info.get("regularMarketPrice"),
     )
     ke = _finite(summary.get("cost_of_equity"))
-    dividend = _finite(
-        inputs.get("indicated_dividend")
-        if inputs.get("indicated_dividend") is not None
-        else (info.get("dividendRate") or info.get("trailingAnnualDividendRate"))
+    dividend = _first_finite(
+        inputs.get("indicated_dividend"),
+        info.get("dividendRate"),
+        info.get("trailingAnnualDividendRate"),
     )
-    market_cap = _finite(
-        inputs.get("market_cap")
-        if inputs.get("market_cap") is not None
-        else info.get("marketCap")
+    market_cap = _first_finite(
+        inputs.get("market_cap"),
+        info.get("marketCap"),
     )
-    debt = _finite(inputs.get("total_debt")) or 0.0
-    cash = _finite(inputs.get("cash_and_equivalents")) or 0.0
-    shares = _finite(
-        inputs.get("shares_outstanding")
-        if inputs.get("shares_outstanding") is not None
-        else info.get("sharesOutstanding")
+    raw_debt = _finite(inputs.get("total_debt"))
+    raw_cash = _finite(inputs.get("cash_and_equivalents"))
+    has_net_debt_inputs = raw_debt is not None or raw_cash is not None
+    debt = raw_debt if raw_debt is not None else 0.0
+    cash = raw_cash if raw_cash is not None else 0.0
+    net_debt = (debt - cash) if has_net_debt_inputs else None
+    shares = _first_finite(
+        inputs.get("shares_outstanding"),
+        info.get("sharesOutstanding"),
     )
-    market_ev = (market_cap + debt - cash) if market_cap is not None else None
+    market_ev = (
+        (market_cap + net_debt)
+        if market_cap is not None and net_debt is not None
+        else None
+    )
     relative_info = _relative_block(state, inputs)
     relative_result = relative_info.get("result")
     relative_value = None
@@ -811,9 +832,9 @@ def build_report_pack(state: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(matrix.get("peer_medians"), dict):
         peer_median = _finite(matrix["peer_medians"].get("ev_to_ebitda"))
 
-    fifty_low = _finite(inputs.get("fifty_two_week_low") or info.get("fiftyTwoWeekLow"))
-    fifty_high = _finite(
-        inputs.get("fifty_two_week_high") or info.get("fiftyTwoWeekHigh")
+    fifty_low = _first_finite(inputs.get("fifty_two_week_low"), info.get("fiftyTwoWeekLow"))
+    fifty_high = _first_finite(
+        inputs.get("fifty_two_week_high"), info.get("fiftyTwoWeekHigh")
     )
 
     pack: Dict[str, Any] = {
@@ -846,7 +867,7 @@ def build_report_pack(state: Dict[str, Any]) -> Dict[str, Any]:
         "terminal_growth": _finite(applied.get("terminal_growth_rate")),
         "market_cap": market_cap,
         "market_ev": market_ev,
-        "net_debt": debt - cash,
+        "net_debt": net_debt,
         "shares_outstanding": shares,
         "share_dilution": summary.get("share_dilution") or {},
         "sbc_to_revenue": _finite((summary.get("share_dilution") or {}).get("sbc_to_revenue")),
@@ -940,14 +961,19 @@ def _valuation_points(pack: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "kind": "marker",
             }
         )
-    street_pt = (pack.get("street") or {}).get("target_mean")
+    street = pack.get("street") or {}
+    street_pt = street.get("target_mean")
+    street_pt_label = "Street mean PT"
+    if street_pt is None and street.get("target_median") is not None:
+        street_pt = street.get("target_median")
+        street_pt_label = "Street median PT"
     if street_pt is not None:
         points.append(
             {
-                "label": "Street mean PT",
+                "label": street_pt_label,
                 "value": street_pt,
-                "low": (pack.get("street") or {}).get("target_low"),
-                "high": (pack.get("street") or {}).get("target_high"),
+                "low": street.get("target_low"),
+                "high": street.get("target_high"),
                 "kind": "marker",
             }
         )

@@ -139,8 +139,13 @@ def build_peer_comparison_matrix(
     Includes peer-group medians (competitors only, excluding target).
     """
     target = target_ticker.strip().upper()
-    peers = [t.strip().upper() for t in competitor_tickers if t.strip()]
-    peers = [t for t in peers if t != target]
+    peers: List[str] = []
+    seen_peers = {target}
+    for raw in competitor_tickers:
+        symbol = str(raw or "").strip().upper()
+        if symbol and symbol not in seen_peers:
+            seen_peers.add(symbol)
+            peers.append(symbol)
 
     all_tickers = [target] + peers
     by_ticker: Dict[str, Dict[str, Any]] = {}

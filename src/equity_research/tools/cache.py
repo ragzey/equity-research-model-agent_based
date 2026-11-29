@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -17,7 +18,9 @@ logger = logging.getLogger("LocalCache")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache"
-ISO_KEY = re.compile(r"^\d{4}-\d{2}-\d{2}")
+ISO_KEY = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: Set[str] = set()
 
@@ -61,61 +64,71 @@ def _connect() -> sqlite3.Connection:
     db_key = str(path.resolve())
     existed = path.is_file() and path.stat().st_size > 0
     connection = sqlite3.connect(path, timeout=15.0)
-    if db_key not in _INITIALIZED_DBS or not existed:
-        with _INIT_LOCK:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS cache (
-                    cache_key TEXT PRIMARY KEY,
-                    payload TEXT NOT NULL,
-                    stored_at TEXT NOT NULL
+    try:
+        if db_key not in _INITIALIZED_DBS or not existed:
+            with _INIT_LOCK:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cache (
+                        cache_key TEXT PRIMARY KEY,
+                        payload TEXT NOT NULL,
+                        stored_at TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            connection.commit()
-            _INITIALIZED_DBS.add(db_key)
+                connection.commit()
+                _INITIALIZED_DBS.add(db_key)
+    except Exception:
+        connection.close()
+        raise
     return connection
 
 
 def to_jsonable(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, bool)):
         return value
-    if value != value:
-        return None
     if isinstance(value, float):
-        if value in {float("inf"), float("-inf")}:
+        if not math.isfinite(value):
             return None
         return value
+    if isinstance(value, dict):
+        return {str(key): to_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(item) for item in value]
     if isinstance(value, (datetime, date)):
         text = str(value)
         if text in {"NaT", "<NA>"}:
             return None
         return value.isoformat()
-    if type(value).__module__ == "numpy":
+    mod = type(value).__module__ or ""
+    if mod == "numpy" or mod.startswith("numpy."):
         try:
+            if getattr(value, "ndim", 0) > 0 and hasattr(value, "tolist"):
+                return to_jsonable(value.tolist())
             return to_jsonable(value.item())
         except Exception:
             return str(value)
-    if isinstance(value, dict):
-        return {str(key): to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [to_jsonable(item) for item in value]
     text = str(value)
-    if text in {"NaT", "<NA>"}:
+    if text in {"NaT", "<NA>", "nan", "NaN"}:
+        return None
+    try:
+        is_nan = bool(value != value)
+    except (TypeError, ValueError):
+        is_nan = False
+    if is_nan:
         return None
     return text
 
 
 def _parse_iso_key(key: str) -> Any:
+    if not ISO_KEY.match(key):
+        return key
     normalized = key.replace("Z", "").replace(" ", "T", 1)
     try:
         parsed = datetime.fromisoformat(normalized)
         return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
     except ValueError:
-        try:
-            return datetime.strptime(key[:19], "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return key
+        return key
 
 
 def _revive(value: Any) -> Any:
@@ -133,6 +146,8 @@ def _revive(value: Any) -> Any:
 
 
 def cache_get(namespace: str, key: str, ttl_seconds: int) -> Optional[Any]:
+    if ttl_seconds <= 0:
+        return None
     cache_key = f"{namespace}:{key}"
     try:
         with closing(_connect()) as connection:
@@ -151,21 +166,30 @@ def cache_get(namespace: str, key: str, ttl_seconds: int) -> Optional[Any]:
         return None
     payload, stored_at = row
     try:
-        stored = datetime.fromisoformat(stored_at)
-    except ValueError:
+        raw_ts = stored_at.strip()
+        if raw_ts.endswith(("Z", "z")):
+            raw_ts = raw_ts[:-1] + "+00:00"
+        stored = datetime.fromisoformat(raw_ts)
+    except (AttributeError, TypeError, ValueError):
         return None
+    if stored.tzinfo is not None:
+        stored = stored.astimezone(timezone.utc).replace(tzinfo=None)
     age = (_utc_now() - stored).total_seconds()
     if age > ttl_seconds:
         return None
     try:
         return _revive(json.loads(payload))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, TypeError):
         return None
 
 
 def cache_set(namespace: str, key: str, value: Any) -> None:
     cache_key = f"{namespace}:{key}"
-    payload = json.dumps(to_jsonable(value), ensure_ascii=False)
+    try:
+        payload = json.dumps(to_jsonable(value), ensure_ascii=False)
+    except (TypeError, ValueError):
+        logger.exception("Cache serialization failed for %s", cache_key)
+        return
     stmt = """
         INSERT INTO cache (cache_key, payload, stored_at)
         VALUES (?, ?, ?)

@@ -24,12 +24,9 @@
     let min = Math.min(...nums);
     let max = Math.max(...nums);
     if (min === max) {
-      min *= 0.9;
-      max *= 1.1;
-      if (min === max) {
-        min -= 1;
-        max += 1;
-      }
+      const delta = Math.abs(min) * 0.1 || 1;
+      min -= delta;
+      max += delta;
     }
     const span = max - min;
     return { min: min - span * pad, max: max + span * pad };
@@ -38,6 +35,12 @@
   function xScale(value, min, max, left, right) {
     if (max === min) return (left + right) / 2;
     return left + ((value - min) / (max - min)) * (right - left);
+  }
+
+  function finiteNum(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
   }
 
   function formatUsd(value) {
@@ -60,15 +63,18 @@
     const values = [];
     points.forEach((point) => {
       ["value", "low", "high"].forEach((key) => {
-        const number = Number(point[key]);
-        if (Number.isFinite(number)) values.push(number);
+        const number = finiteNum(point[key]);
+        if (number !== null) values.push(number);
       });
     });
+    if (!values.length) return;
     const { min, max } = niceBounds(values, 0.08);
     const left = 128;
     const right = width - 18;
     const top = 18;
-    const rows = points.filter((p) => p.kind !== "market");
+    const rows = points.filter(
+      (p) => p.kind !== "market" && finiteNum(p.value) !== null
+    );
     const rowH = rows.length ? Math.min(42, (height - 56) / rows.length) : 36;
     const axisY = height - 28;
 
@@ -96,13 +102,16 @@
 
     rows.forEach((point, index) => {
       const y = top + rowH * index + rowH * 0.55;
+      const label = String(point.label || "");
       ctx.fillStyle = ink;
       ctx.textAlign = "right";
       ctx.font = "12px Segoe UI, system-ui, sans-serif";
-      ctx.fillText(point.label, left - 10, y + 4);
-      const mid = Number(point.value);
-      const low = Number.isFinite(Number(point.low)) ? Number(point.low) : mid;
-      const high = Number.isFinite(Number(point.high)) ? Number(point.high) : mid;
+      ctx.fillText(label, left - 10, y + 4);
+      const mid = finiteNum(point.value);
+      const lowVal = finiteNum(point.low);
+      const highVal = finiteNum(point.high);
+      const low = lowVal !== null ? lowVal : mid;
+      const high = highVal !== null ? highVal : mid;
       const x1 = xScale(low, min, max, left, right);
       const x2 = xScale(high, min, max, left, right);
       const xm = xScale(mid, min, max, left, right);
@@ -113,17 +122,19 @@
       ctx.lineTo(Math.max(x1, x2), y);
       ctx.stroke();
       ctx.lineWidth = 1;
-      ctx.fillStyle = point.kind === "marker" && point.label.includes("target")
-        ? market
-        : accent;
+      ctx.fillStyle =
+        point.kind === "marker" && label.toLowerCase().includes("target")
+          ? market
+          : accent;
       ctx.beginPath();
       ctx.arc(xm, y, 5, 0, Math.PI * 2);
       ctx.fill();
     });
 
     const marketPoint = points.find((p) => p.kind === "market");
-    if (marketPoint && Number.isFinite(Number(marketPoint.value))) {
-      const x = xScale(Number(marketPoint.value), min, max, left, right);
+    const marketValue = marketPoint ? finiteNum(marketPoint.value) : null;
+    if (marketValue !== null) {
+      const x = xScale(marketValue, min, max, left, right);
       ctx.strokeStyle = market;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
@@ -150,9 +161,12 @@
     const right = width - 14;
     const top = 28;
     const bottom = height - 28;
-    const stock = points.map((p) => Number(p.stock));
-    const bench = points.map((p) => Number(p.benchmark));
-    const { min, max } = niceBounds(stock.concat(bench), 0.08);
+    const stock = points.map((p) => finiteNum(p.stock));
+    const bench = points.map((p) => finiteNum(p.benchmark));
+    const { min, max } = niceBounds(
+      stock.concat(bench).filter((v) => v !== null),
+      0.08
+    );
 
     const yAt = (value) =>
       bottom - ((value - min) / (max - min || 1)) * (bottom - top);
@@ -177,11 +191,20 @@
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
+      let started = false;
       values.forEach((value, index) => {
+        if (value === null) {
+          started = false;
+          return;
+        }
         const x = xAt(index);
         const y = yAt(value);
-        if (index === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       });
       ctx.stroke();
     }
@@ -191,9 +214,9 @@
     ctx.lineWidth = 1;
     ctx.fillStyle = muted;
     ctx.textAlign = "left";
-    ctx.fillText(points[0].date, left, height - 8);
+    ctx.fillText(String(points[0].date || ""), left, height - 8);
     ctx.textAlign = "right";
-    ctx.fillText(points[points.length - 1].date, right, height - 8);
+    ctx.fillText(String(points[points.length - 1].date || ""), right, height - 8);
 
     const ticker = series.ticker || "Stock";
     const benchLabel = series.benchmark_label || series.benchmark || "Benchmark";

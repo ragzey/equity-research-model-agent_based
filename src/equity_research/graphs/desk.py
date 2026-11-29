@@ -105,9 +105,11 @@ def apply_override_decisions(
                 "Missing or invalid reviewer action; reverted to baseline."
             )
         if action == "reject":
-            if key not in baseline:
+            if key != "company_specific_risk_premium" and key not in baseline:
                 continue
             applied[key] = revert_value(key, baseline)
+            if key == "sales_to_capital" and "stable_sales_to_capital" in baseline:
+                applied["stable_sales_to_capital"] = baseline["stable_sales_to_capital"]
             prior = str(rationales.get(key, "") or "")
             if prior.startswith("REJECTED by "):
                 rationales[key] = prior
@@ -116,6 +118,8 @@ def apply_override_decisions(
                     f"REJECTED by assumption reviewer; reverted to baseline. {reason} "
                     f"Candidate rationale was: {prior}"
                 ).strip()
+            if key == "high_growth_years":
+                rationales["high_growth_horizon"] = rationales[key]
             audit.append(
                 {
                     "key": key,
@@ -125,6 +129,8 @@ def apply_override_decisions(
                 }
             )
         else:
+            if key not in applied:
+                applied[key] = revert_value(key, baseline)
             audit.append(
                 {
                     "key": key,
@@ -137,6 +143,8 @@ def apply_override_decisions(
                 rationales[key] = f"{rationales[key]} Desk decision: {reason}"
             elif reason:
                 rationales[key] = reason
+            if key == "high_growth_years" and key in rationales:
+                rationales["high_growth_horizon"] = rationales[key]
 
     applied["rationales"] = rationales
     applied["decisions"] = audit

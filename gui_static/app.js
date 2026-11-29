@@ -17,6 +17,12 @@ function $(id) {
   return document.querySelector(id);
 }
 
+function finiteNum(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
 function fmtUsd(value) {
   if (value === null || value === undefined || value === "") return "—";
   const number = Number(value);
@@ -45,11 +51,20 @@ function fmtSignedPct(value) {
   return `${sign}${(number * 100).toFixed(1)}%`;
 }
 
+function fmtSignedPp(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  const sign = number > 0 ? "+" : "";
+  return `${sign}${(number * 100).toFixed(1)} pp`;
+}
+
 function setState(label) {
   runState.textContent = label;
 }
 
 function showError(message) {
+  lastPack = null;
   empty.hidden = true;
   workspace.hidden = false;
   $("#identity").innerHTML = `<p class="error">${escapeHtml(message)}</p>`;
@@ -57,6 +72,7 @@ function showError(message) {
   $("#metrics").innerHTML = "";
   $("#key-data").innerHTML = "";
   $("#charts").innerHTML = "";
+  $("#downloads").innerHTML = "";
   $("#panel-memo").innerHTML = "";
   $("#panel-assumptions").innerHTML = "";
   $("#panel-sources").innerHTML = "";
@@ -100,6 +116,7 @@ function inferredProvider(key, selected) {
 
 function safeHttpUrl(raw) {
   const href = String(raw || "").trim();
+  if (/[\x00-\x1f\x7f]/.test(href)) return "";
   if (/^https?:\/\//i.test(href)) return href;
   return "";
 }
@@ -316,19 +333,26 @@ function renderStreetBlock(pack) {
         kind === "percent" ? fmtPct(row.model) : fmtUsd(row.model);
       const street =
         kind === "percent" ? fmtPct(row.street) : fmtUsd(row.street);
+      const gap =
+        kind === "percent" ? fmtSignedPp(row.gap) : fmtSignedPct(row.gap);
       return `<tr>
         <td>${escapeHtml(row.item || "")}</td>
         <td>${model}</td>
         <td>${street}</td>
-        <td>${fmtSignedPct(row.gap)}</td>
+        <td>${gap}</td>
         <td>${escapeHtml(row.tests || "")}</td>
       </tr>`;
     })
     .join("");
-  const nCount = Number(block.n_analysts);
-  const n = Number.isFinite(nCount)
-    ? ` ${escapeHtml(String(Math.round(nCount)))} analysts.`
-    : "";
+  const rawAnalysts = block.n_analysts;
+  const nCount =
+    rawAnalysts === null || rawAnalysts === undefined || rawAnalysts === ""
+      ? NaN
+      : Number(rawAnalysts);
+  const n =
+    Number.isFinite(nCount) && Math.round(nCount) > 0
+      ? ` ${escapeHtml(String(Math.round(nCount)))} analysts.`
+      : "";
   return `
     <h2>Model versus Street</h2>
     <p class="chart-note">Yahoo consensus versus the accepted model.${n} Gaps are the thesis, not a recommendation.</p>
@@ -449,9 +473,11 @@ function renderSummary(summary) {
   const peerChip = peers.length
     ? `<span class="chip">peers ${escapeHtml(peers.join(" "))} (${escapeHtml(peerMode)})</span>`
     : "";
+  const dcfW = finiteNum(pack.dcf_weight);
+  const relW = finiteNum(pack.relative_weight);
   const mixChip =
-    pack.dcf_weight != null && pack.relative_weight != null
-      ? `<span class="chip">mix ${(Number(pack.dcf_weight) * 100).toFixed(0)}/${(Number(pack.relative_weight) * 100).toFixed(0)}${pack.valuation_mix ? ` ${escapeHtml(String(pack.valuation_mix))}` : ""}</span>`
+    dcfW !== null && relW !== null
+      ? `<span class="chip">mix ${(dcfW * 100).toFixed(0)}/${(relW * 100).toFixed(0)}${pack.valuation_mix ? ` ${escapeHtml(String(pack.valuation_mix))}` : ""}</span>`
       : "";
   $("#identity").innerHTML = `
     <div class="ticker">${name}</div>
@@ -469,23 +495,32 @@ function renderSummary(summary) {
   const rating = pack.model_rating || summary.model_rating;
   const ratingLabel = rating ? String(rating).toUpperCase() : "N/A";
   const showValue = summary.valuation_method !== "unsupported_financial";
+  const streetBlock = pack.street || {};
+  const streetPt =
+    streetBlock.target_mean != null
+      ? streetBlock.target_mean
+      : streetBlock.target_median;
+  const streetPtLabel =
+    streetBlock.target_mean != null ? "Street mean PT" : "Street median PT";
   $("#cover").innerHTML = showValue
     ? `
     <div class="rating ${ratingClass(rating)}">${escapeHtml(ratingLabel)}</div>
-    <div class="cover-cell"><span>12-month PT</span><strong>${fmtUsd(pack.price_target_12m)}</strong></div>
-    <div class="cover-cell"><span>Share price</span><strong>${fmtUsd(pack.share_price != null ? pack.share_price : summary.share_price)}</strong></div>
-    <div class="cover-cell"><span>Upside to PT</span><strong>${fmtSignedPct(pack.upside_to_pt)}</strong></div>
-    <div class="cover-cell"><span>Fair value</span><strong>${fmtUsd(pack.fair_value)}</strong></div>
-    ${
-      pack.operating_scenarios && pack.operating_scenarios.bear_pt != null
-        ? `<div class="cover-cell"><span>Bear / bull PT</span><strong>${fmtUsd(pack.operating_scenarios.bear_pt)} / ${fmtUsd(pack.operating_scenarios.bull_pt)}</strong></div>`
-        : ""
-    }
-    ${
-      pack.street && pack.street.target_mean != null
-        ? `<div class="cover-cell"><span>Street mean PT</span><strong>${fmtUsd(pack.street.target_mean)}</strong></div>`
-        : ""
-    }
+    <div class="cover-cells">
+      <div class="cover-cell"><span>12-month PT</span><strong>${fmtUsd(pack.price_target_12m)}</strong></div>
+      <div class="cover-cell"><span>Share price</span><strong>${fmtUsd(pack.share_price != null ? pack.share_price : summary.share_price)}</strong></div>
+      <div class="cover-cell"><span>Upside to PT</span><strong>${fmtSignedPct(pack.upside_to_pt)}</strong></div>
+      <div class="cover-cell"><span>Fair value</span><strong>${fmtUsd(pack.fair_value)}</strong></div>
+      ${
+        pack.operating_scenarios && pack.operating_scenarios.bear_pt != null
+          ? `<div class="cover-cell"><span>Bear / bull PT</span><strong>${fmtUsd(pack.operating_scenarios.bear_pt)} / ${fmtUsd(pack.operating_scenarios.bull_pt)}</strong></div>`
+          : ""
+      }
+      ${
+        streetPt != null
+          ? `<div class="cover-cell"><span>${streetPtLabel}</span><strong>${fmtUsd(streetPt)}</strong></div>`
+          : ""
+      }
+    </div>
     <p class="disclaimer">${escapeHtml(pack.model_rating_note || "Model output only; not an investment recommendation.")}</p>
   `
     : `<p class="disclaimer">Financial-services firms are out of scope for this FCFF model.</p>`;
@@ -578,7 +613,7 @@ function renderSummary(summary) {
     ["Category growth", (packet.category_growth || {}).view, (packet.category_growth || {}).evidence, (packet.category_growth || {}).source_url],
     ["Pricing power", (packet.pricing_power || {}).view, (packet.pricing_power || {}).evidence, (packet.pricing_power || {}).source_url],
     ["Cycle", (packet.cycle || {}).view, (packet.cycle || {}).evidence, (packet.cycle || {}).source_url],
-    ["Demand inflection", (packet.demand_inflection || {}).direction, (packet.demand_inflection || {}).evidence, (packet.demand_inflection || {}).source_url],
+    ["Demand inflection", (packet.demand_inflection || {}).direction || (packet.demand_inflection || {}).view, (packet.demand_inflection || {}).evidence, (packet.demand_inflection || {}).source_url],
     ["Rates", (packet.macro || {}).rates_view, (packet.macro || {}).evidence, (packet.macro || {}).source_url],
   ]
     .filter((row) => row[1] || row[2])
@@ -635,12 +670,13 @@ function renderSummary(summary) {
       </div>`
     )
     .join("");
+  const cccDays = finiteNum(opsMetrics.ccc_days);
+  const nwcSales = finiteNum(opsMetrics.nwc_to_sales);
+  const impliedStc = finiteNum(opsMetrics.implied_sales_to_capital);
   const metricBits = [
-    opsMetrics.ccc_days != null ? `CCC ${Number(opsMetrics.ccc_days).toFixed(1)} days` : "",
-    opsMetrics.nwc_to_sales != null ? `NWC/sales ${(Number(opsMetrics.nwc_to_sales) * 100).toFixed(1)}%` : "",
-    opsMetrics.implied_sales_to_capital != null
-      ? `Implied STC ${Number(opsMetrics.implied_sales_to_capital).toFixed(2)}`
-      : "",
+    cccDays !== null ? `CCC ${cccDays.toFixed(1)} days` : "",
+    nwcSales !== null ? `NWC/sales ${(nwcSales * 100).toFixed(1)}%` : "",
+    impliedStc !== null ? `Implied STC ${impliedStc.toFixed(2)}` : "",
   ].filter(Boolean);
   const opsMetricsLine = metricBits.length
     ? `<p class="hint">${escapeHtml(metricBits.join(" · "))}</p>`
@@ -666,12 +702,13 @@ function renderSummary(summary) {
       </div>`
     )
     .join("");
+  const gpPs = finiteNum(gpMetrics.price_to_sales);
+  const gpCagr = finiteNum(gpMetrics.historical_cagr);
+  const gpFade = finiteNum(gpMetrics.fade_sales_to_capital);
   const gpBits = [
-    gpMetrics.price_to_sales != null ? `P/S ${Number(gpMetrics.price_to_sales).toFixed(1)}x` : "",
-    gpMetrics.historical_cagr != null ? `CAGR ${(Number(gpMetrics.historical_cagr) * 100).toFixed(1)}%` : "",
-    gpMetrics.fade_sales_to_capital != null
-      ? `Fade STC ${Number(gpMetrics.fade_sales_to_capital).toFixed(2)}`
-      : "",
+    gpPs !== null ? `P/S ${gpPs.toFixed(1)}x` : "",
+    gpCagr !== null ? `CAGR ${(gpCagr * 100).toFixed(1)}%` : "",
+    gpFade !== null ? `Fade STC ${gpFade.toFixed(2)}` : "",
   ].filter(Boolean);
   const gpMetricsLine = gpBits.length
     ? `<p class="hint">${escapeHtml(gpBits.join(" · "))}</p>`
@@ -692,14 +729,16 @@ function renderSummary(summary) {
       </div>`
     )
     .join("");
+  const mixDcfW = finiteNum(mixPacket.dcf_weight);
+  const mixRelW = finiteNum(mixPacket.relative_weight);
+  const mixPeerCount = finiteNum(mixMetrics.peer_count);
+  const mixSameInd = finiteNum(mixMetrics.same_industry_count);
   const mixBits = [
-    mixPacket.dcf_weight != null && mixPacket.relative_weight != null
-      ? `${(Number(mixPacket.dcf_weight) * 100).toFixed(0)}/${(Number(mixPacket.relative_weight) * 100).toFixed(0)}`
+    mixDcfW !== null && mixRelW !== null
+      ? `${(mixDcfW * 100).toFixed(0)}/${(mixRelW * 100).toFixed(0)}`
       : "",
-    mixMetrics.peer_count != null ? `${Number(mixMetrics.peer_count)} peers` : "",
-    mixMetrics.same_industry_count != null
-      ? `${Number(mixMetrics.same_industry_count)} same industry`
-      : "",
+    mixPeerCount !== null ? `${mixPeerCount} peers` : "",
+    mixSameInd !== null ? `${mixSameInd} same industry` : "",
   ].filter(Boolean);
   const mixMetricsLine = mixBits.length
     ? `<p class="hint">${escapeHtml(mixBits.join(" · "))}</p>`
@@ -756,18 +795,29 @@ function renderSummary(summary) {
   `;
 }
 
+let reportRequestId = 0;
+
 async function openReport(name) {
+  const reqId = ++reportRequestId;
   setState("Loading memo");
-  const response = await fetch(`/api/reports/${encodeURIComponent(name)}`);
-  if (!response.ok) {
-    showError("Could not open that memo.");
+  try {
+    const response = await fetch(`/api/reports/${encodeURIComponent(name)}`);
+    if (reqId !== reportRequestId) return;
+    if (!response.ok) {
+      showError("Could not open that memo.");
+      setState("Idle");
+      return;
+    }
+    const summary = await response.json();
+    if (reqId !== reportRequestId) return;
+    renderSummary(summary);
+    switchTab("memo");
     setState("Idle");
-    return;
+  } catch (err) {
+    if (reqId !== reportRequestId) return;
+    showError(err && err.message ? err.message : "Could not open that memo.");
+    setState("Idle");
   }
-  const summary = await response.json();
-  renderSummary(summary);
-  switchTab("memo");
-  setState("Idle");
 }
 
 async function pollJob(jobId) {
@@ -791,7 +841,7 @@ async function pollJob(jobId) {
         switchTab("memo");
         setState("Done");
         runBtn.disabled = false;
-        await loadMeta();
+        loadMeta().catch(() => {});
         return;
       }
       if (job.status === "error") {
@@ -813,6 +863,7 @@ async function pollJob(jobId) {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (runBtn.disabled) return;
   const openaiKey = $("#openai-key").value.trim();
   const openaiModel = $("#openai-model").value.trim();
   const llmProvider = $("#llm-provider") ? $("#llm-provider").value : "auto";
@@ -836,31 +887,42 @@ form.addEventListener("submit", async (event) => {
   switchTab("log");
   logEl.textContent = "Starting run…";
   setState("Starting");
-  const response = await fetch("/api/run", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ticker: $("#ticker").value,
-      target_year: $("#year").value,
-      peers: $("#peers").value,
-      bonds: $("#bonds").value,
-      openai_api_key: openaiKey,
-      openai_model: openaiModel,
-      llm_provider: llmProvider,
-    }),
-  });
-  const data = await response.json();
-  if (!response.ok) {
-    showError(data.error || "Could not start a run.");
+  try {
+    const response = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticker: $("#ticker").value,
+        target_year: $("#year").value,
+        peers: $("#peers").value,
+        bonds: $("#bonds").value,
+        openai_api_key: openaiKey,
+        openai_model: openaiModel,
+        llm_provider: llmProvider,
+      }),
+    });
+    let data = {};
+    try {
+      data = await response.json();
+    } catch (_parseErr) {
+      data = {};
+    }
+    if (!response.ok || !data.job_id) {
+      showError(data.error || `Could not start a run (HTTP ${response.status}).`);
+      runBtn.disabled = false;
+      setState("Idle");
+      return;
+    }
+    await pollJob(data.job_id);
+  } catch (err) {
+    showError(err && err.message ? err.message : "Could not reach local server.");
     runBtn.disabled = false;
-    setState("Idle");
-    return;
+    setState("Failed");
   }
-  await pollJob(data.job_id);
 });
 
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !runBtn.disabled) {
     form.requestSubmit();
   }
 });

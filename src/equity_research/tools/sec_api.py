@@ -145,7 +145,8 @@ def resolve_listed_symbol(
         and raw == raw.upper()
         and bool(re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", symbol))
     )
-    if looks_like_ticker and ticker_data is None:
+    is_dot_share_class = bool(re.fullmatch(r"[A-Z]{1,4}\.[A-Z]", symbol))
+    if looks_like_ticker and not is_dot_share_class and ticker_data is None:
         cached_map = cache_get("sec_tickers", "all", TTL_TICKER_MAP)
         if not isinstance(cached_map, dict) or not cached_map:
             return symbol
@@ -165,6 +166,11 @@ def resolve_listed_symbol(
     by_ticker = {str(row["ticker"]).strip().upper(): row for row in entries}
     if symbol in by_ticker:
         return symbol
+    if "." in symbol:
+        hyphenated = symbol.replace(".", "-")
+        if hyphenated in by_ticker:
+            logger.info("Normalized share-class ticker %s to %s", symbol, hyphenated)
+            return hyphenated
     if not entries and " " not in raw and re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", symbol):
         return symbol
 
@@ -212,8 +218,11 @@ def get_cik_for_ticker(ticker: str) -> Optional[str]:
         return cached_cik
     try:
         ticker_data = _company_ticker_map()
+        candidates = {listed}
+        if "." in listed:
+            candidates.add(listed.replace(".", "-"))
         for entry in ticker_data.values():
-            if str(entry.get("ticker") or "").upper() == listed:
+            if str(entry.get("ticker") or "").upper() in candidates:
                 cik = str(entry["cik_str"]).zfill(10)
                 logger.info("CIK resolved: %s -> %s", listed, cik)
                 cache_set("sec_cik", listed, cik)
@@ -237,16 +246,17 @@ def _clean_html(html: str) -> str:
     return merged
 
 
-def _heading_positions(upper: str, keywords: Tuple[str, ...]) -> List[int]:
+def _heading_positions(text: str, keywords: Tuple[str, ...]) -> List[int]:
     positions: List[int] = []
     for keyword in keywords:
         # Match headings near start of a line (optionally preceded by PART I/II/III/IV),
         # avoiding mid-sentence cross-references such as "See Item 7".
         escaped = re.escape(keyword.rstrip("."))
         pattern = re.compile(
-            rf"(?:^|\n)\s*(?:PART\s+[IVX]+\s*[\.\-—:]?\s*)?({escaped})(?:\b|[\.\s\-—:])"
+            rf"(?:^|\n)\s*(?:PART\s+[IVX]+\s*[\.\-—:]?\s*)?({escaped})(?:\b|[\.\s\-—:])",
+            re.IGNORECASE,
         )
-        for match in pattern.finditer(upper):
+        for match in pattern.finditer(text):
             positions.append(match.start(1))
     return sorted(set(positions))
 
@@ -258,9 +268,8 @@ def _find_real_section(
     max_chars: int = MAX_SECTION_CHARS,
 ) -> Optional[str]:
     """Find a substantive section while skipping short table-of-contents entries."""
-    upper = clean_text.upper()
-    candidates = _heading_positions(upper, start_keywords)
-    end_positions = _heading_positions(upper, end_keywords)
+    candidates = _heading_positions(clean_text, start_keywords)
+    end_positions = _heading_positions(clean_text, end_keywords)
 
     for start in candidates:
         valid_ends = [end for end in end_positions if end > start + 10]

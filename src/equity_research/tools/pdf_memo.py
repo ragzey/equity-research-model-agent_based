@@ -125,8 +125,15 @@ class ResearchNotePDF(FPDF):
             return
         self.set_font("Helvetica", size=8)
         self.set_text_color(*MUTED)
-        self.cell(0, 5, _latin(f"Equity Research  |  {ticker}"), align="R")
-        self.ln(2)
+        self.cell(
+            0,
+            5,
+            _latin(f"Equity Research  |  {ticker}"),
+            align="R",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+        self.ln(1)
         self.set_draw_color(*RULE)
         self.line(self.l_margin, self.get_y(), self.w - self.r_margin, self.get_y())
         self.ln(4)
@@ -143,13 +150,28 @@ def _write_wrapped(pdf: FPDF, text: str, height: float) -> None:
     if not payload.strip():
         pdf.ln(height)
         return
+    if pdf.get_x() > pdf.w - pdf.r_margin - 10.0:
+        pdf.set_x(pdf.l_margin)
+    avail_w = max(10.0, pdf.w - pdf.r_margin - pdf.get_x())
     try:
-        pdf.multi_cell(pdf.epw, height, payload)
+        pdf.multi_cell(avail_w, height, payload, new_x="LMARGIN", new_y="NEXT")
     except FPDFException:
-        pdf.set_font("Helvetica", size=7)
-        for index in range(0, len(payload), 70):
-            pdf.multi_cell(pdf.epw, 4, payload[index : index + 70])
-        pdf.set_font("Helvetica", size=10)
+        saved_family = pdf.font_family or "Helvetica"
+        saved_style = pdf.font_style or ""
+        saved_size = pdf.font_size_pt or 10
+        try:
+            pdf.set_font("Helvetica", size=7)
+            pdf.set_x(pdf.l_margin)
+            for index in range(0, len(payload), 70):
+                pdf.multi_cell(
+                    pdf.epw,
+                    4,
+                    payload[index : index + 70],
+                    new_x="LMARGIN",
+                    new_y="NEXT",
+                )
+        finally:
+            pdf.set_font(saved_family, saved_style, saved_size)
 
 
 def _rating_fill(rating: str) -> Tuple[int, int, int]:
@@ -189,8 +211,16 @@ def _draw_masthead(pdf: ResearchNotePDF, identity: Dict[str, Any]) -> None:
         f"      Share price {_money(identity.get('share_price'))}"
         f"      Upside {_pct(identity.get('upside'))}  "
     )
-    pdf.cell(pdf.epw, 8, _latin(strip), fill=True)
-    pdf.ln(10)
+    pdf.cell(
+        pdf.epw,
+        8,
+        _latin(strip),
+        fill=True,
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+    pdf.set_fill_color(*WHITE)
+    pdf.ln(2)
     pdf.set_text_color(*MUTED)
     pdf.set_font("Helvetica", size=9)
     valuation_date = identity.get("valuation_date") or date.today()
@@ -208,9 +238,16 @@ def _parse_table(lines: Sequence[str], start: int) -> Tuple[List[List[str]], int
     index = start
     while index < len(lines):
         line = lines[index].rstrip()
-        if not line.strip().startswith("|"):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
             break
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        inner = stripped[1:]
+        if inner.endswith("|") and not inner.endswith("\\|"):
+            inner = inner[:-1]
+        cells = [
+            cell.strip().replace("\\|", "|")
+            for cell in re.split(r"(?<!\\)\|", inner)
+        ]
         if cells and not all(re.fullmatch(r":?-{3,}:?", cell or "") for cell in cells):
             rows.append(cells)
         index += 1
@@ -224,10 +261,19 @@ def _render_table(pdf: ResearchNotePDF, rows: List[List[str]]) -> None:
     normalised = [row + [""] * (width - len(row)) for row in rows]
     pdf.ln(1)
     heading = FontFace(emphasis="BOLD", color=INK, fill_color=FILL, size_pt=7)
+    saved_family = pdf.font_family or "Helvetica"
+    saved_style = pdf.font_style or ""
+    saved_size = pdf.font_size_pt or 10
     try:
+        pdf.set_font("Helvetica", size=7)
+        pdf.set_fill_color(*WHITE)
+        pdf.set_draw_color(*RULE)
+        pdf.set_text_color(*INK)
+        pdf.set_x(pdf.l_margin)
         with pdf.table(
             first_row_as_headings=True,
             headings_style=heading,
+            cell_fill_mode="NONE",
             line_height=4.2,
             text_align="LEFT",
             padding=1.2,
@@ -239,9 +285,11 @@ def _render_table(pdf: ResearchNotePDF, rows: List[List[str]]) -> None:
                     table_row.cell(_latin(cell))
     except Exception:
         pdf.set_font("Helvetica", size=7)
+        pdf.set_x(pdf.l_margin)
         for row in normalised:
             _write_wrapped(pdf, " | ".join(row), 4)
-        pdf.set_font("Helvetica", size=10)
+    finally:
+        pdf.set_font(saved_family, saved_style, saved_size)
     pdf.ln(2)
 
 

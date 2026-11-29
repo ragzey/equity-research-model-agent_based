@@ -133,7 +133,8 @@ def company_products_node(state: EquityResearchState) -> Dict[str, Any]:
         if part
     )
     grounded = "\n".join(part for part in (filing_text, excerpts, web_blob) if part)
-    catalog = _source_catalog(state, filing_text=grounded)
+    filing_only = "\n".join(part for part in (filing_text, excerpts) if part)
+    catalog = _source_catalog(state, filing_text=filing_only)
     allowed_urls = ledger_source_urls(state)
     allowed = {ticker}
     for symbol in state.get("competitor_tickers") or []:

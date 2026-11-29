@@ -238,10 +238,16 @@ button[type="submit"]:disabled {
 
 .cover {
   display: grid;
-  grid-template-columns: auto repeat(4, minmax(0, 1fr));
+  grid-template-columns: auto 1fr;
   margin-bottom: 14px;
   background: var(--accent);
   color: #fff;
+}
+
+.cover-cells {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  align-items: stretch;
 }
 
 .cover .rating {
@@ -532,7 +538,11 @@ button[type="submit"]:disabled {
   }
 
   .cover {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr;
+  }
+
+  .cover-cells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .cover .rating,

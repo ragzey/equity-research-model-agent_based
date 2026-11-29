@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -14,6 +16,14 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from bs4 import (
+    BeautifulSoup,
+    CData,
+    Comment,
+    Declaration,
+    Doctype,
+    ProcessingInstruction,
+)
 from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, render_template, request, send_file
 from markdown import markdown
@@ -83,11 +93,146 @@ def _env_status() -> Dict[str, bool]:
     }
 
 
-def _sanitize_html_attr(match: re.Match[str]) -> str:
-    attr, quote, raw_url = match.group(1), match.group(2), (match.group(3) or "").strip()
-    if re.match(r"(?i)^(?:https?://|#)", raw_url):
-        return match.group(0)
-    return f"{attr}={quote}#{quote}"
+_ALLOWED_MEMO_TAGS = frozenset(
+    {
+        "p",
+        "br",
+        "hr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "strong",
+        "b",
+        "em",
+        "i",
+        "code",
+        "pre",
+        "blockquote",
+        "ul",
+        "ol",
+        "li",
+        "table",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "th",
+        "td",
+        "a",
+        "span",
+        "div",
+        "sup",
+        "sub",
+        "del",
+        "dl",
+        "dt",
+        "dd",
+    }
+)
+_DROP_MEMO_TAGS = frozenset(
+    {
+        "script",
+        "style",
+        "iframe",
+        "object",
+        "embed",
+        "svg",
+        "math",
+        "template",
+        "applet",
+        "noscript",
+        "img",
+        "audio",
+        "video",
+        "source",
+        "link",
+        "meta",
+        "base",
+        "form",
+        "input",
+        "button",
+        "textarea",
+        "select",
+    }
+)
+_TABLE_ALIGN_STYLE_RE = re.compile(
+    r"(?i)^text-align\s*:\s*(?:left|center|right)\s*;?$"
+)
+_CODE_LANG_CLASS_RE = re.compile(r"^language-[A-Za-z0-9_+-]+$")
+
+
+def _safe_memo_href(raw_url: Any) -> str:
+    if not isinstance(raw_url, str):
+        return "#"
+    raw = raw_url.strip()
+    if not raw or re.search(r"[\x00-\x1f\x7f]", raw):
+        return "#"
+    decoded = html.unescape(raw).strip()
+    if not decoded or re.search(r"[\x00-\x1f\x7f]", decoded):
+        return "#"
+    if re.match(r"(?i)^(?:https?://|#)", raw) and re.match(
+        r"(?i)^(?:https?://|#)", decoded
+    ):
+        return raw
+    return "#"
+
+
+def _sanitize_rendered_html(rendered: str) -> str:
+    """DOM-level tag and attribute allowlist after Markdown rendering."""
+    soup = BeautifulSoup(rendered or "", "html.parser")
+    for node in list(
+        soup.find_all(
+            string=lambda text: isinstance(
+                text, (Comment, ProcessingInstruction, Doctype, Declaration, CData)
+            )
+        )
+    ):
+        node.extract()
+
+    for tag in list(soup.find_all(True)):
+        if getattr(tag, "decomposed", False) or tag.parent is None:
+            continue
+        name = (tag.name or "").lower()
+        if name in _DROP_MEMO_TAGS:
+            tag.decompose()
+            continue
+        if name not in _ALLOWED_MEMO_TAGS:
+            tag.unwrap()
+            continue
+
+        clean_attrs: Dict[str, Any] = {}
+        if name == "a":
+            href = _safe_memo_href(tag.get("href"))
+            clean_attrs["href"] = href
+            if href.lower().startswith(("http://", "https://")):
+                clean_attrs["target"] = "_blank"
+                clean_attrs["rel"] = "noopener noreferrer"
+            title = tag.get("title")
+            if isinstance(title, str) and title.strip():
+                clean_attrs["title"] = title
+        elif name in {"th", "td"}:
+            style = str(tag.get("style") or "").strip()
+            if _TABLE_ALIGN_STYLE_RE.fullmatch(style):
+                clean_attrs["style"] = style
+            align = str(tag.get("align") or "").strip().lower()
+            if align in {"left", "center", "right"}:
+                clean_attrs["align"] = align
+        elif name == "code":
+            classes = tag.get("class") or []
+            if isinstance(classes, str):
+                classes = classes.split()
+            safe_classes = [
+                str(cls)
+                for cls in classes
+                if _CODE_LANG_CLASS_RE.fullmatch(str(cls))
+            ]
+            if safe_classes:
+                clean_attrs["class"] = safe_classes
+        tag.attrs = clean_attrs
+    return str(soup)
 
 
 def _render_memo_html(text: str) -> str:
@@ -102,11 +247,30 @@ def _render_memo_html(text: str) -> str:
         extensions=["tables", "fenced_code"],
         output_format="html",
     )
-    return re.sub(
-        r'(?i)\b(href|src)=(["\'])(.*?)\2',
-        _sanitize_html_attr,
-        rendered,
-    )
+    return _sanitize_rendered_html(rendered)
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _json_clean(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _json_clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_clean(v) for v in value]
+    if isinstance(value, tuple):
+        return [_json_clean(v) for v in value]
+    return value
 
 
 def summarize_state(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -116,12 +280,12 @@ def summarize_state(state: Dict[str, Any]) -> Dict[str, Any]:
     dcf = summary.get("dcf") or {}
     overrides = state.get("dcf_overrides") or {}
     cost_of_debt = summary.get("cost_of_debt") or {}
-    price = inputs.get("share_price")
-    raw_value = state.get("calculated_dcf_value")
-    display_value = max(float(raw_value), 0.0) if raw_value is not None else None
+    price = _finite_float(inputs.get("share_price"))
+    raw_value = _finite_float(state.get("calculated_dcf_value"))
+    display_value = max(raw_value, 0.0) if raw_value is not None else None
     gap = None
-    if price not in (None, "") and display_value is not None and float(price) > 0:
-        gap = display_value / float(price) - 1.0
+    if price is not None and display_value is not None and price > 0:
+        gap = display_value / price - 1.0
 
     memo_path = state.get("final_equity_memo_path")
     pdf_path = state.get("final_equity_memo_pdf_path")
@@ -205,7 +369,7 @@ def summarize_state(state: Dict[str, Any]) -> Dict[str, Any]:
         "pdf_download_name": pack.get("pdf_download_name"),
         "has_pdf": bool(pdf_path and Path(pdf_path).is_file()),
     }
-    return payload
+    return _json_clean(payload)
 
 
 def _write_sidecar(summary: Dict[str, Any]) -> None:
@@ -214,8 +378,11 @@ def _write_sidecar(summary: Dict[str, Any]) -> None:
         return
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     sidecar = REPORTS_DIR / name.replace("_memo.md", "_gui.json")
-    slim = {key: value for key, value in summary.items() if key != "memo_html"}
-    sidecar.write_text(json.dumps(slim, indent=2, default=str), encoding="utf-8")
+    slim = _json_clean({key: value for key, value in summary.items() if key != "memo_html"})
+    sidecar.write_text(
+        json.dumps(slim, indent=2, default=str, allow_nan=False),
+        encoding="utf-8",
+    )
 
 
 def _list_reports(limit: int = 12) -> List[Dict[str, Any]]:
@@ -283,8 +450,8 @@ def _safe_report_path(name: str) -> Path:
 def _refresh_memo_pdf(pdf_path: Path, as_stem: Optional[str] = None) -> str:
     """Rebuild the research-note PDF and return the short download stem."""
     ticker = pdf_path.name.split("_")[0]
-    markdown_path = pdf_path.with_name(pdf_path.name.replace("_memo.pdf", "_memo.md"))
-    sidecar_path = pdf_path.with_name(pdf_path.name.replace("_memo.pdf", "_gui.json"))
+    markdown_path = pdf_path.with_name(re.sub(r"(?i)_memo\.pdf$", "_memo.md", pdf_path.name))
+    sidecar_path = pdf_path.with_name(re.sub(r"(?i)_memo\.pdf$", "_gui.json", pdf_path.name))
     summary: Dict[str, Any] = {}
     if sidecar_path.is_file():
         try:
@@ -304,9 +471,21 @@ def _refresh_memo_pdf(pdf_path: Path, as_stem: Optional[str] = None) -> str:
             "industry": pack.get("industry") or summary.get("industry"),
             "country": pack.get("country") or summary.get("country"),
             "rating": pack.get("model_rating") or summary.get("model_rating"),
-            "price_target": pack.get("price_target_12m") or summary.get("price_target_12m"),
-            "share_price": pack.get("share_price") or summary.get("share_price"),
-            "upside": pack.get("upside_to_pt") or summary.get("upside_to_pt"),
+            "price_target": (
+                pack.get("price_target_12m")
+                if pack.get("price_target_12m") is not None
+                else summary.get("price_target_12m")
+            ),
+            "share_price": (
+                pack.get("share_price")
+                if pack.get("share_price") is not None
+                else summary.get("share_price")
+            ),
+            "upside": (
+                pack.get("upside_to_pt")
+                if pack.get("upside_to_pt") is not None
+                else summary.get("upside_to_pt")
+            ),
             "valuation_date": _report_date_from_name(pdf_path.name),
         }
         write_memo_pdf(markdown_text, pdf_path, identity=identity)
@@ -424,7 +603,7 @@ def api_job(job_id: str):
         job = JOBS.get(job_id)
         if job is None:
             abort(404)
-        return jsonify(_job_public(job))
+        return jsonify(_json_clean(_job_public(job)))
 
 
 @app.get("/api/reports/<name>")
@@ -464,18 +643,27 @@ def api_report(name: str):
             "pdf_download_name": ticker,
             "partial": True,
         }
-    return jsonify(summary)
+    return jsonify(_json_clean(summary))
 
 
 @app.get("/api/files/<name>")
 def api_file(name: str):
     path = _safe_report_path(name)
     if name.lower().endswith(".pdf"):
-        markdown_path = path.with_name(name.replace("_memo.pdf", "_memo.md"))
-        if not path.is_file() and not markdown_path.is_file():
+        markdown_path = (
+            path.with_name(name[:-9] + "_memo.md")
+            if name.lower().endswith("_memo.pdf")
+            else None
+        )
+        has_md = bool(markdown_path and markdown_path.is_file())
+        if not path.is_file() and not has_md:
             abort(404)
         stem = pdf_download_stem(request.args.get("as"), name.split("_")[0])
-        if not path.is_file() and markdown_path.is_file():
+        needs_build = has_md and (
+            not path.is_file()
+            or markdown_path.stat().st_mtime > path.stat().st_mtime
+        )
+        if needs_build:
             try:
                 stem = _refresh_memo_pdf(path, request.args.get("as"))
             except Exception:

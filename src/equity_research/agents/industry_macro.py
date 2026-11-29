@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..agents.quant import fetch_ten_year_treasury_yield
@@ -189,7 +191,7 @@ def _numbers_in_ledger(sentence: str, ledger_text: str) -> bool:
     """
     haystack = (ledger_text or "").replace(",", "")
     for token in _NUMBER_RE.findall((sentence or "").replace(",", "")):
-        pattern = rf"(?<![\d.]){re.escape(token)}(?![\d.])"
+        pattern = rf"(?<![\d.]){re.escape(token)}(?!(?:\d|\.\d))"
         if not re.search(pattern, haystack):
             return False
     return True
@@ -202,6 +204,8 @@ def _ground_narrative(
     allowed_urls: Optional[Iterable[str]] = None,
 ) -> str:
     raw = " ".join(str(value or "").split())
+    if not raw or raw.lower() in {"null", "none", "n/a"}:
+        return ""
     if has_blocked_link(raw, allowed_urls):
         return ""
     text = _evidence(raw, limit=1800)
@@ -221,13 +225,14 @@ def _ground_narrative(
 
 
 def _ground_block(
-    block: Dict[str, Any],
+    block: Any,
     *,
     view_key: str,
     allowed: set[str],
     ledger_text: str,
     source_catalog: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, str]:
+    block = block if isinstance(block, dict) else {}
     view = _clip_view(block.get(view_key) or block.get("view"), allowed)
     evidence = _evidence(block.get("evidence"))
     if evidence and not _in_ledger(evidence, ledger_text):
@@ -559,7 +564,9 @@ def _margins_from_snapshot(
     target_margin = None
     if isinstance(target_row, dict):
         try:
-            target_margin = float(target_row.get("operating_margin_pct"))
+            parsed_target = float(target_row.get("operating_margin_pct"))
+            if math.isfinite(parsed_target):
+                target_margin = parsed_target
         except (TypeError, ValueError):
             target_margin = None
     peers: List[float] = []
@@ -567,13 +574,14 @@ def _margins_from_snapshot(
         if str(symbol).strip().upper() == target or not isinstance(row, dict):
             continue
         try:
-            peers.append(float(row.get("operating_margin_pct")))
+            parsed = float(row.get("operating_margin_pct"))
+            if math.isfinite(parsed):
+                peers.append(parsed)
         except (TypeError, ValueError):
             continue
     if target_margin is None or not peers:
         return target_margin, None, target or None
-    peers.sort()
-    mid = peers[len(peers) // 2]
+    mid = float(median(peers))
     return target_margin, mid, target or None
 
 
@@ -606,23 +614,24 @@ def _cycle_from_ledger(snapshot: Optional[Dict[str, Any]]) -> Optional[Dict[str,
         if not isinstance(row, dict):
             continue
         try:
-            growths.append(float(row.get("revenue_growth_yoy_pct")))
+            parsed = float(row.get("revenue_growth_yoy_pct"))
+            if math.isfinite(parsed):
+                growths.append(parsed)
         except (TypeError, ValueError):
             continue
     if not growths:
         return None
-    growths.sort()
-    median = growths[len(growths) // 2]
-    if median >= CYCLE_GROWTH_POINTS:
+    median_growth = float(median(growths))
+    if median_growth >= CYCLE_GROWTH_POINTS:
         view = "upswing"
-    elif median <= -CYCLE_GROWTH_POINTS:
+    elif median_growth <= -CYCLE_GROWTH_POINTS:
         view = "downswing"
     else:
         view = "mid"
     return {
         "view": view,
         "evidence": (
-            f"Peer and target trailing revenue growth median is {median:.1f} percent."
+            f"Peer and target trailing revenue growth median is {median_growth:.1f} percent."
         ),
         "source": "ledger",
     }
@@ -795,7 +804,8 @@ def industry_macro_node(state: EquityResearchState) -> Dict[str, Any]:
         ]
     )
     growth_text = "\n".join(part for part in (filing_text, excerpts, web_blob) if part)
-    catalog = _source_catalog(state, filing_text=growth_text)
+    filing_only = "\n".join(part for part in (filing_text, excerpts) if part)
+    catalog = _source_catalog(state, filing_text=filing_only)
     allowed_urls = ledger_source_urls(state)
     allowed_tickers = {ticker}
     for symbol in (state.get("competitor_tickers") or []):

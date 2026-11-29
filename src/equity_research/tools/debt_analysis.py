@@ -101,7 +101,6 @@ def refresh_damodaran_spreads() -> Optional[Dict[str, Any]]:
             r"[^0-9%]{0,40}"
             r"([0-9]+\.[0-9]+)\s*%",
             text,
-            flags=re.IGNORECASE,
         )
         seen = {}
         for rating, spread_pct in matches:
@@ -339,17 +338,29 @@ def interpolate_bond_yields(
         return yields[0]
 
     if target_maturity > maturities[-1]:
+        anchor_idx = None
+        for idx in range(len(maturities) - 2, -1, -1):
+            if maturities[-1] - maturities[idx] >= 0.5:
+                anchor_idx = idx
+                break
+        if anchor_idx is None:
+            logger.warning(
+                "Target maturity (%s yrs) is longer than longest bond (%s yrs) and bond "
+                "maturity span is under 0.5 years. Using longest yield as flat proxy.",
+                target_maturity,
+                maturities[-1],
+            )
+            return float(yields[-1])
         logger.warning(
             "Target maturity (%s yrs) is longer than longest bond (%s yrs). Extrapolating linearly.",
             target_maturity,
             maturities[-1],
         )
-        denom = maturities[-1] - maturities[-2]
-        if denom == 0:
-            return yields[-1]
-        slope = (yields[-1] - yields[-2]) / denom
+        denom = maturities[-1] - maturities[anchor_idx]
+        slope = (yields[-1] - yields[anchor_idx]) / denom
         extrapolated = yields[-1] + slope * (target_maturity - maturities[-1])
-        return max(0.0, float(extrapolated))
+        upper_cap = max(0.30, max(yields) * 1.5)
+        return min(upper_cap, max(0.005, float(extrapolated)))
 
     idx = 0
     while idx < len(maturities) and maturities[idx] < target_maturity:
@@ -408,8 +419,15 @@ def calculate_cost_of_debt(
 
         abs_interest = abs(int_val)
         if abs_interest <= 0:
-            logger.info("Interest expense is zero. Firm has a near-zero cash interest burden.")
-            coverage_ratio = 999.0
+            if ebit_val > 0:
+                logger.info("Interest expense is zero. Firm has a near-zero cash interest burden.")
+                coverage_ratio = 999.0
+            else:
+                logger.info(
+                    "Interest expense is zero with non-positive EBIT (%.2f); assigning distressed synthetic coverage.",
+                    ebit_val,
+                )
+                coverage_ratio = 0.0
         else:
             coverage_ratio = ebit_val / abs_interest
 

@@ -13,6 +13,7 @@ import requests
 from .cache import TTL_PEERS, cache_get, cache_set
 from .peer_analysis import fetch_peer_metadata
 from ..utils.grounding import contains_web_link
+from ..utils.llm_client import redact_secrets
 
 logger = logging.getLogger("PeerDiscovery")
 
@@ -126,7 +127,8 @@ def _finnhub_peer_symbols(ticker: str) -> List[str]:
         return []
     response = requests.get(
         FINNHUB_PEERS_URL,
-        params={"symbol": ticker, "token": token},
+        params={"symbol": ticker},
+        headers={"X-Finnhub-Token": token},
         timeout=20,
     )
     response.raise_for_status()
@@ -180,8 +182,13 @@ def discover_peer_candidates(ticker: str) -> Dict[str, Any]:
                 current["sources"].append("finnhub_peers")
         if any("finnhub_peers" in row["sources"] for row in by_ticker.values()):
             sources_used.append("finnhub_peers")
-    except Exception:
-        logger.exception("Finnhub peer lookup failed for %s", clean)
+    except Exception as exc:
+        logger.warning(
+            "Finnhub peer lookup failed for %s (%s): %s",
+            clean,
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
 
     candidates = sorted(
         by_ticker.values(),
@@ -236,13 +243,17 @@ def score_peer(
 
 def apply_named_picks(
     candidates: List[Dict[str, Any]],
-    picks: List[str],
+    picks: Any,
     max_peers: int = MAX_PEERS,
 ) -> List[str]:
     """Keep only tickers that appeared in the harvested candidate list."""
     allowed = {str(row.get("ticker") or "").upper() for row in candidates}
+    if isinstance(picks, str):
+        picks = [picks]
+    elif not isinstance(picks, (list, tuple, set)):
+        picks = []
     selected: List[str] = []
-    for raw in picks or []:
+    for raw in picks:
         symbol = _clean_ticker(raw)
         if not symbol or symbol not in allowed or symbol in selected:
             continue

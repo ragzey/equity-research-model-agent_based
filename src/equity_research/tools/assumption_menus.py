@@ -261,7 +261,7 @@ def _reason_numbers_in_ledger(reason: str, ledger: str) -> bool:
         return True
     haystack = ledger.replace(",", "")
     for token in _NUMBER_RE.findall((reason or "").replace(",", "")):
-        pattern = rf"(?<![\d.]){re.escape(token)}(?![\d.])"
+        pattern = rf"(?<![\d.]){re.escape(token)}(?!(?:\d|\.\d))"
         if not re.search(pattern, haystack):
             return False
     return True
@@ -299,6 +299,18 @@ def resolve_labeled_choice(
     return default if default in allowed else (allowed[0] if allowed else default)
 
 
+def _positive_finite(value: Any) -> Optional[float]:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if numeric != numeric or numeric in (float("inf"), float("-inf")) or numeric <= 0:
+        return None
+    return numeric
+
+
 def _target_margin_and_cap(state: Dict[str, Any]) -> Tuple[float, float, Dict[str, Any]]:
     income_statement = state.get("income_statement") or {}
     if not income_statement:
@@ -306,25 +318,41 @@ def _target_margin_and_cap(state: Dict[str, Any]) -> Tuple[float, float, Dict[st
 
     peer_matrix = state.get("peer_comparison_matrix")
     ticker = str(state.get("ticker") or "").strip().upper()
-    market_cap = None
+    market_cap: Optional[float] = None
     if isinstance(peer_matrix, dict):
         target = peer_matrix.get("target") or ticker
         target_metrics = (peer_matrix.get("metrics") or {}).get(target) or {}
         if isinstance(target_metrics, dict):
-            market_cap = target_metrics.get("market_cap")
+            market_cap = _positive_finite(target_metrics.get("market_cap"))
 
     if market_cap is None:
         meta_entry = (state.get("peer_metadata") or {}).get(ticker) or {}
         if isinstance(meta_entry, dict):
-            market_cap = meta_entry.get("market_cap")
+            market_cap = _positive_finite(meta_entry.get("market_cap"))
     if market_cap is None:
         market = state.get("market_info") or {}
-        market_cap = market.get("marketCap")
+        market_cap = _positive_finite(market.get("marketCap"))
         if market_cap is None:
-            price = market.get("currentPrice") or market.get("regularMarketPrice")
-            shares = market.get("sharesOutstanding")
-            if price and shares and float(price) > 0 and float(shares) > 0:
-                market_cap = float(price) * float(shares)
+            price = _positive_finite(market.get("currentPrice")) or _positive_finite(
+                market.get("regularMarketPrice")
+            )
+            shares = _positive_finite(market.get("sharesOutstanding"))
+            if price is not None and shares is not None:
+                try:
+                    from .share_dilution import resolve_diluted_shares
+
+                    share_info = resolve_diluted_shares(
+                        market,
+                        income_statement,
+                        ttm_financials=state.get("ttm_financials"),
+                        share_price=price,
+                    )
+                    resolved_shares = _positive_finite(share_info.get("shares"))
+                    if resolved_shares is not None:
+                        shares = resolved_shares
+                except Exception:
+                    pass
+                market_cap = price * shares
     if market_cap is None:
         raise ValueError(
             "Market cap is required for baseline assumptions; run Aggregator with peer metadata."
@@ -402,6 +430,7 @@ def build_assumption_bundle(
         ),
         proposed["sales_to_capital"],
     )
+    baseline["stable_sales_to_capital"] = proposed["stable_sales_to_capital"]
     proposed.setdefault("rationales", {})["sales_to_capital"] = (
         f"Sales-to-capital {proposed['sales_to_capital']:.2f} from "
         f"{baseline.get('sales_to_capital_source') or 'firm-type default'}. "

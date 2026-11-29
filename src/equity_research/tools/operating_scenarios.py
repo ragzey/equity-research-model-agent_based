@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .assumption_menus import (
@@ -304,7 +305,8 @@ def _run_case(
     )
     from .report_pack import blend_fair_value, price_target_12m
 
-    dcf_ps = max(float(result["intrinsic_value_per_share"]), 0.0)
+    raw_ps = float(result["intrinsic_value_per_share"])
+    dcf_ps = max(raw_ps, 0.0)
     fair, dcf_w, rel_w = blend_fair_value(dcf_ps, relative_value, mix_dcf, mix_rel)
     target = price_target_12m(fair, ke, dividend)
     if target is not None:
@@ -313,6 +315,7 @@ def _run_case(
     return {
         **assumptions,
         "terminal_growth_rate": g,
+        "raw_dcf_per_share": raw_ps,
         "dcf_per_share": dcf_ps,
         "fair_value": fair,
         "price_target_12m": target,
@@ -325,10 +328,89 @@ def _run_case(
     }
 
 
+def _candidate_options(
+    key: str,
+    *,
+    allowed: Dict[str, Any],
+    menu: Dict[str, Any],
+    applied: Dict[str, Any],
+    base_label: str,
+    risk_free_rate: Optional[float],
+    firm_type: Optional[str],
+    packet: Optional[Dict[str, Any]],
+    baseline_stable: Optional[float],
+) -> List[Tuple[str, Any]]:
+    """Permitted menu options plus the reviewer-accepted base value, deduplicated."""
+    options: List[Tuple[str, Any]] = []
+    if key == "sales_to_capital":
+        base_val: Any = (
+            float(applied["sales_to_capital"]),
+            float(applied["stable_sales_to_capital"]),
+        )
+    elif key == "high_growth_years":
+        base_val = int(applied["high_growth_years"])
+    elif key == "terminal_growth_rate":
+        base_val = float(applied["terminal_growth_rate"])
+    else:
+        base_val = float(applied[key])
+    options.append((base_label, base_val))
+
+    for label in _permitted_labels(key, allowed, menu):
+        raw = menu.get(label)
+        if raw is None:
+            continue
+        try:
+            if key == "high_growth_years":
+                val: Any = int(raw)
+                same = any(existing == val for _, existing in options)
+            elif key == "terminal_growth_rate":
+                val = clip_terminal_growth(
+                    raw,
+                    risk_free_rate,
+                    firm_type=firm_type,
+                    packet=packet,
+                )
+                same = any(abs(float(existing) - float(val)) < 1e-9 for _, existing in options)
+            elif key == "sales_to_capital":
+                stc = float(raw)
+                stable = stable_sales_to_capital_for_label(
+                    label,
+                    stc,
+                    baseline_stable if baseline_stable is not None else applied.get("stable_sales_to_capital"),
+                )
+                val = (stc, stable)
+                same = any(
+                    abs(existing[0] - stc) < 1e-9 and abs(existing[1] - stable) < 1e-9
+                    for _, existing in options
+                )
+            else:
+                val = float(raw)
+                same = any(abs(float(existing) - float(val)) < 1e-9 for _, existing in options)
+        except (TypeError, ValueError):
+            continue
+        if not same:
+            options.append((label, val))
+    return options
+
+
+def _tie_rank(labels: Dict[str, str], order: Dict[str, Tuple[str, ...]]) -> Tuple[int, ...]:
+    ranks: List[int] = []
+    for key in _MENU_KEYS:
+        pref = order.get(key, ())
+        lbl = labels.get(key, "")
+        ranks.append(pref.index(lbl) if lbl in pref else len(pref))
+    return tuple(ranks)
+
+
 def build_operating_scenarios(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     Three DCFs that change operating labels only. WACC, beta, and the peer
     multiple stay on the base case.
+
+    Bull and bear are chosen by evaluating actual DCF per share across the
+    evidence-gated allowed menu (including the reviewer-accepted base value)
+    so Bear <= Base <= Bull holds mathematically even when ROIC < WACC or
+    near-term margins are negative.
     """
     summary = state.get("valuation_summary") or {}
     applied = dict(summary.get("applied_dcf_assumptions") or {})
@@ -368,19 +450,6 @@ def build_operating_scenarios(state: Dict[str, Any]) -> Optional[Dict[str, Any]]
     baseline_stable = (classification or {}).get("stable_sales_to_capital")
     base_labels = _base_labels(menus, applied, state)
 
-    def labels_for(order: Dict[str, Tuple[str, ...]]) -> Dict[str, str]:
-        picked: Dict[str, str] = {}
-        for key in _MENU_KEYS:
-            label = _pick_label(
-                key,
-                order[key],
-                allowed,
-                menus.get(key) or {},
-            )
-            if label:
-                picked[key] = label
-        return picked
-
     cases: Dict[str, Any] = {}
     base_case = {
         "name": "base",
@@ -408,20 +477,94 @@ def build_operating_scenarios(state: Dict[str, Any]) -> Optional[Dict[str, Any]]
     except (TypeError, ValueError):
         return None
 
-    for name, labels in (("bear", labels_for(BEAR_ORDER)), ("bull", labels_for(BULL_ORDER))):
-        assumptions = _case_assumptions(
-            name=name,
-            labels=labels,
-            menus=menus,
+    per_key_options = [
+        _candidate_options(
+            key,
+            allowed=allowed,
+            menu=menus.get(key) or {},
             applied=applied,
+            base_label=base_labels.get(key) or _DEFAULT_LABELS[key],
             risk_free_rate=rf,
             firm_type=classification.get("firm_type"),
             packet=packet,
             baseline_stable=baseline_stable,
         )
+        for key in _MENU_KEYS
+    ]
+
+    wacc = float(dcf["wacc_applied"])
+    terminal_wacc = float(dcf["terminal_wacc_applied"])
+    base_raw_ps = float(cases["base"]["raw_dcf_per_share"])
+    best_bear: Tuple[float, Tuple[int, ...], Dict[str, Any]] = (
+        base_raw_ps,
+        _tie_rank(base_case["labels"], BEAR_ORDER),
+        dict(base_case, name="bear"),
+    )
+    best_bull: Tuple[float, Tuple[int, ...], Dict[str, Any]] = (
+        base_raw_ps,
+        tuple(-r for r in _tie_rank(base_case["labels"], BULL_ORDER)),
+        dict(base_case, name="bull"),
+    )
+
+    for combo in product(*per_key_options):
+        (g_lbl, g_val), (y_lbl, y_val), (tg_lbl, tg_val), (m_lbl, m_val), (stc_lbl, stc_pair) = combo
+        stc_val, stable_val = stc_pair
+        tg_clipped = min(float(tg_val), terminal_wacc - 0.02)
+        labels = {
+            "high_growth_rate": g_lbl,
+            "high_growth_years": y_lbl,
+            "terminal_growth_rate": tg_lbl,
+            "terminal_margin": m_lbl,
+            "sales_to_capital": stc_lbl,
+        }
+        try:
+            eval_res = perform_3stage_dcf_valuation(
+                base_revenue=float(applied["base_revenue"]),
+                base_ebit=float(applied["base_ebit"]),
+                sales_to_capital=float(stc_val),
+                high_growth_rate=float(g_val),
+                wacc=wacc,
+                terminal_wacc=terminal_wacc,
+                shares_outstanding=float(inputs["shares_outstanding"]),
+                total_debt=float(inputs["total_debt"]),
+                cash_and_equivalents=float(inputs["cash_and_equivalents"]),
+                high_growth_years=int(y_val),
+                transition_years=int(applied["transition_years"]),
+                terminal_growth_rate=tg_clipped,
+                terminal_margin=float(m_val),
+                stable_sales_to_capital=float(stable_val),
+                interest_expense=float(applied.get("interest_expense") or 0.0),
+            )
+            raw_ps = float(eval_res["intrinsic_value_per_share"])
+        except (TypeError, ValueError):
+            continue
+
+        candidate = {
+            "labels": labels,
+            "high_growth_rate": float(g_val),
+            "high_growth_years": int(y_val),
+            "transition_years": int(applied["transition_years"]),
+            "terminal_margin": float(m_val),
+            "sales_to_capital": float(stc_val),
+            "stable_sales_to_capital": float(stable_val),
+            "terminal_growth_rate": tg_clipped,
+        }
+        bear_rank = _tie_rank(labels, BEAR_ORDER)
+        if raw_ps < best_bear[0] - 1e-9 or (
+            abs(raw_ps - best_bear[0]) <= 1e-9 and bear_rank < best_bear[1]
+        ):
+            best_bear = (raw_ps, bear_rank, {**candidate, "name": "bear"})
+
+        bull_rank = tuple(-r for r in _tie_rank(labels, BULL_ORDER))
+        if raw_ps > best_bull[0] + 1e-9 or (
+            abs(raw_ps - best_bull[0]) <= 1e-9 and bull_rank > best_bull[1]
+        ):
+            best_bull = (raw_ps, bull_rank, {**candidate, "name": "bull"})
+
+    for name, chosen in (("bear", best_bear[2]), ("bull", best_bull[2])):
         try:
             cases[name] = _run_case(
-                assumptions,
+                chosen,
                 applied=applied,
                 inputs=inputs,
                 dcf=dcf,
@@ -433,6 +576,9 @@ def build_operating_scenarios(state: Dict[str, Any]) -> Optional[Dict[str, Any]]
             )
         except (TypeError, ValueError):
             continue
+
+    for case in cases.values():
+        case.pop("raw_dcf_per_share", None)
 
     if "bear" not in cases or "bull" not in cases:
         return {

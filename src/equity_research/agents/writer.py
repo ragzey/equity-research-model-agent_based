@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List
-import json
+from typing import Any, Dict, List, Optional
 
 from ..graphs.desk import WRITER, format_transcript, inbox
 from ..graphs.state import EquityResearchState
@@ -20,30 +21,59 @@ from ..utils.llm_client import LLMCallError, chat_json
 logger = logging.getLogger("LeadWriter")
 
 
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _md_cell(text: Any) -> str:
+    return " ".join(str(text or "").split()).replace("|", "\\|")
+
+
+def _md_url(url: Any) -> str:
+    return (
+        str(url or "")
+        .strip()
+        .replace(" ", "%20")
+        .replace("|", "%7C")
+        .replace("(", "%28")
+        .replace(")", "%29")
+    )
+
+
 def _fmt_number(value: Any, decimals: int = 2) -> str:
-    if value is None:
+    num = _finite(value)
+    if num is None:
         return "N/A"
-    return f"{float(value):,.{decimals}f}"
+    return f"{num:,.{decimals}f}"
 
 
 def _fmt_percent(value: Any) -> str:
-    if value is None:
+    num = _finite(value)
+    if num is None:
         return "N/A"
-    return f"{float(value):.2%}"
+    return f"{num:.2%}"
 
 
 def _fmt_usd(value: Any) -> str:
-    if value is None:
+    num = _finite(value)
+    if num is None:
         return "N/A"
-    return f"${float(value):,.2f}"
+    return f"${num:,.2f}"
 
 
 def _valuation_signal(current_price: Any, intrinsic_value: Any, verified: bool) -> str:
     """Kept for tests and older callers; cover copy now uses the report pack."""
-    if not verified or current_price is None or intrinsic_value is None:
+    price = _finite(current_price)
+    raw_value = _finite(intrinsic_value)
+    if not verified or price is None or raw_value is None:
         return "Withheld — valuation not mathematically verified."
-    price = float(current_price)
-    value = max(float(intrinsic_value), 0.0)
+    value = max(raw_value, 0.0)
     if price <= 0:
         return "Withheld — invalid current price."
     gap = value / price - 1
@@ -74,20 +104,18 @@ def _header_block(state: EquityResearchState, pack: Dict[str, Any]) -> str:
 
 def _exec_summary(pack: Dict[str, Any], qualitative_lead: str) -> str:
     rating = (pack.get("model_rating") or "Withheld").upper()
-    dcf_w = pack.get("dcf_weight")
-    rel_w = pack.get("relative_weight")
+    dcf_w = _finite(pack.get("dcf_weight"))
+    rel_w = _finite(pack.get("relative_weight"))
     mix = "100% DCF"
     if dcf_w is not None and rel_w is not None and rel_w > 0:
         mix = f"{dcf_w:.0%} three-stage FCFF DCF of {_fmt_usd(pack.get('dcf_value'))} and {rel_w:.0%} peer-median EV/EBITDA of {_fmt_usd(pack.get('relative_value'))}"
     elif pack.get("dcf_value") is not None:
         mix = f"100% three-stage FCFF DCF of {_fmt_usd(pack.get('dcf_value'))}"
-    upside = pack.get("upside_to_pt")
-    upside_text = _fmt_percent(upside) if upside is not None else "N/A"
-    if upside is not None:
-        upside_text = f"{upside:+.1%}"
+    upside = _finite(pack.get("upside_to_pt"))
+    upside_text = f"{upside:+.1%}" if upside is not None else "N/A"
     relative_gap = pack.get("relative_unavailable_reason")
     relative_clause = ""
-    if relative_gap and (pack.get("relative_weight") or 0) == 0:
+    if relative_gap and (rel_w or 0) == 0:
         relative_clause = f" {relative_gap}"
     lead = qualitative_lead.strip()
     if len(lead) > 520:
@@ -108,7 +136,9 @@ def _key_data_markdown(pack: Dict[str, Any]) -> str:
         return "Key data unavailable."
     lines = ["| Item | Value |", "|---|---|"]
     for row in rows:
-        lines.append(f"| {row.get('label', '')} | {row.get('value', '')} |")
+        lines.append(
+            f"| {_md_cell(row.get('label', ''))} | {_md_cell(row.get('value', ''))} |"
+        )
     return "\n".join(lines)
 
 
@@ -123,7 +153,7 @@ def _valuation_exhibit(pack: Dict[str, Any]) -> str:
     for point in points:
         lines.append(
             "| {label} | {low} | {mid} | {high} |".format(
-                label=point.get("label", ""),
+                label=_md_cell(point.get("label", "")),
                 low=_fmt_usd(point.get("low")) if point.get("low") is not None else "—",
                 mid=_fmt_usd(point.get("value")),
                 high=_fmt_usd(point.get("high")) if point.get("high") is not None else "—",
@@ -160,22 +190,21 @@ def _assumption_table(pack: Dict[str, Any]) -> str:
         "|---|---|---|---|",
     ]
     for row in rows:
-        justification = " ".join(str(row.get("justification") or "").split())
         lines.append(
             "| {item} | {value} | {justification} | {source} |".format(
-                item=row.get("item", ""),
-                value=row.get("value", ""),
-                justification=justification,
-                source=row.get("source", ""),
+                item=_md_cell(row.get("item", "")),
+                value=_md_cell(row.get("value", "")),
+                justification=_md_cell(row.get("justification", "")),
+                source=_md_cell(row.get("source", "")),
             )
         )
     return "\n".join(lines)
 
 
 def _md_source(block: Any, *, url: str = "") -> str:
-    href = str(url or "").strip()
+    href = _md_url(url)
     if not href and isinstance(block, dict):
-        href = str(block.get("source_url") or "").strip()
+        href = _md_url(block.get("source_url") or "")
     if href:
         return f"[source]({href})"
     if isinstance(block, dict) and str(block.get("source") or "") == "ledger":
@@ -235,8 +264,8 @@ def _industry_driver_table(packet: Dict[str, Any]) -> str:
         if str(shown).strip().lower() == "insufficient":
             shown = "insufficient 10-K or ledger evidence"
         lines.append(
-            f"| {label} | {shown} | "
-            f"{' '.join(str(evidence or '').split()) or 'n/a'} | {source} |"
+            f"| {_md_cell(label)} | {_md_cell(shown)} | "
+            f"{_md_cell(evidence) or 'n/a'} | {source} |"
         )
     rf = (packet.get("macro") or {}).get("risk_free_rate")
     if rf is not None:
@@ -250,8 +279,8 @@ def _industry_driver_table(packet: Dict[str, Any]) -> str:
         )
         lines.append(
             "| Markets | "
-            + "; ".join(str(item) for item in markets)
-            + f" | copied names | {market_source} |"
+            + _md_cell("; ".join(str(item) for item in markets))
+            + f" | copied names | {_md_cell(market_source)} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -269,9 +298,9 @@ def _watch_table(title: str, rows: Any) -> str:
     for row in items:
         lines.append(
             "| {event} | {assumption} | {evidence} | {source} |".format(
-                event=row.get("event") or "",
-                assumption=row.get("assumption") or "n/a",
-                evidence=" ".join(str(row.get("evidence") or "").split()) or "n/a",
+                event=_md_cell(row.get("event") or ""),
+                assumption=_md_cell(row.get("assumption") or "n/a"),
+                evidence=_md_cell(row.get("evidence") or "") or "n/a",
                 source=_md_source(row),
             )
         )
@@ -291,7 +320,7 @@ def _company_products_table(packet: Dict[str, Any]) -> str:
     if products:
         lines.append(
             "| Products / segments | "
-            + "; ".join(str(item) for item in products)
+            + _md_cell("; ".join(str(item) for item in products))
             + " | names copied from Item 1 or fetched pages | Item 1 / allowlisted IR |"
         )
     mix = packet.get("mix") or {}
@@ -301,8 +330,8 @@ def _company_products_table(packet: Dict[str, Any]) -> str:
         ("Pricing power", pricing, "view"),
     ):
         view = block.get(field) or "insufficient"
-        evidence = " ".join(str(block.get("evidence") or "").split()) or "n/a"
-        lines.append(f"| {label} | {view} | {evidence} | {_md_source(block)} |")
+        evidence = _md_cell(block.get("evidence") or "") or "n/a"
+        lines.append(f"| {_md_cell(label)} | {_md_cell(view)} | {evidence} | {_md_source(block)} |")
     narrative = str(packet.get("narrative") or "").strip()
     body = "\n".join(lines) + "\n"
     if narrative:
@@ -339,8 +368,8 @@ def _operations_driver_table(packet: Dict[str, Any]) -> str:
     ]
     for label, view, evidence in rows:
         lines.append(
-            f"| {label} | {view or 'insufficient'} | "
-            f"{' '.join(str(evidence or '').split()) or 'n/a'} |"
+            f"| {_md_cell(label)} | {_md_cell(view or 'insufficient')} | "
+            f"{_md_cell(evidence) or 'n/a'} |"
         )
     if metrics.get("ccc_days") is not None:
         lines.append(
@@ -398,8 +427,8 @@ def _growth_path_table(packet: Dict[str, Any]) -> str:
     ]
     for label, view, evidence in rows:
         lines.append(
-            f"| {label} | {view or 'insufficient'} | "
-            f"{' '.join(str(evidence or '').split()) or 'n/a'} |"
+            f"| {_md_cell(label)} | {_md_cell(view or 'insufficient')} | "
+            f"{_md_cell(evidence) or 'n/a'} |"
         )
     if metrics.get("price_to_sales") is not None:
         lines.append(
@@ -447,8 +476,8 @@ def _valuation_mix_table(packet: Dict[str, Any]) -> str:
     ]
     for label, view, evidence in rows:
         lines.append(
-            f"| {label} | {view or 'insufficient'} | "
-            f"{' '.join(str(evidence or '').split()) or 'n/a'} |"
+            f"| {_md_cell(label)} | {_md_cell(view or 'insufficient')} | "
+            f"{_md_cell(evidence) or 'n/a'} |"
         )
     if packet.get("dcf_weight") is not None and packet.get("relative_weight") is not None:
         lines.append(
@@ -484,15 +513,15 @@ def _assumption_audit_table(packet: Dict[str, Any]) -> str:
             continue
         lines.append(
             "| {key} | {action} | {reason} |".format(
-                key=row.get("key") or "n/a",
-                action=row.get("action") or "n/a",
-                reason=" ".join(str(row.get("reason") or "").split()) or "n/a",
+                key=_md_cell(row.get("key") or "n/a"),
+                action=_md_cell(row.get("action") or "n/a"),
+                reason=_md_cell(row.get("reason") or "") or "n/a",
             )
         )
     reverted = packet.get("reverted") or []
     if reverted:
         lines.append(
-            f"| Reverted | {', '.join(str(item) for item in reverted)} | "
+            f"| Reverted | {_md_cell(', '.join(str(item) for item in reverted))} | "
             "Python allow-list and independent auditor; Quant uses classifier baseline |"
         )
     narrative = str(packet.get("narrative") or "").strip()
@@ -512,8 +541,8 @@ def _pnl_forecast_table(rows: List[Dict[str, Any]]) -> str:
     for row in rows:
         lines.append(
             "| {year} | {stage} | {revenue} | {ebit} | {margin} | {ni} | {eps} | {fcff} |".format(
-                year=row.get("year", "N/A"),
-                stage=row.get("stage") or "n/a",
+                year=_md_cell(row.get("year", "N/A")),
+                stage=_md_cell(row.get("stage") or "n/a"),
                 revenue=_fmt_number(row.get("revenue")),
                 ebit=_fmt_number(row.get("ebit")),
                 margin=_fmt_percent(row.get("operating_margin")),
@@ -544,7 +573,7 @@ def _scenario_table(block: Dict[str, Any]) -> str:
     for case in cases:
         lines.append(
             "| {name} | {g} | {years} | {m} | {stc} | {tg} | {dcf} | {pt} | {eps} |".format(
-                name=str(case.get("name") or "").title(),
+                name=_md_cell(str(case.get("name") or "").title()),
                 g=_fmt_percent(case.get("high_growth_rate")),
                 years=(
                     case.get("high_growth_years")
@@ -582,12 +611,12 @@ def _catalyst_table(rows: List[Dict[str, Any]]) -> str:
     for row in rows:
         lines.append(
             "| {date} | {scope} | {event} | {assumption} | {impact} | {source} |".format(
-                date=row.get("date_label") or row.get("date") or "n/a",
-                scope=row.get("scope") or "n/a",
-                event=row.get("event") or "",
-                assumption=row.get("assumption") or "",
-                impact=" ".join(str(row.get("model_impact") or "").split()),
-                source=row.get("source") or "",
+                date=_md_cell(row.get("date_label") or row.get("date") or "n/a"),
+                scope=_md_cell(row.get("scope") or "n/a"),
+                event=_md_cell(row.get("event") or ""),
+                assumption=_md_cell(row.get("assumption") or ""),
+                impact=_md_cell(row.get("model_impact") or ""),
+                source=_md_cell(row.get("source") or ""),
             )
         )
     return "\n".join(lines)
@@ -614,27 +643,27 @@ def _street_table(block: Dict[str, Any]) -> str:
     ]
     for row in rows:
         kind = str(row.get("kind") or "usd")
-        gap = row.get("gap")
+        gap = _finite(row.get("gap"))
         if gap is None:
             gap_text = "N/A"
         elif kind == "percent":
-            gap_text = f"{float(gap):+.1%}"
+            gap_text = f"{gap * 100.0:+.1f} pp"
         else:
-            gap_text = f"{float(gap):+.1%}"
+            gap_text = f"{gap:+.1%}"
         lines.append(
             "| {item} | {model} | {street} | {gap} | {tests} |".format(
-                item=row.get("item") or "",
+                item=_md_cell(row.get("item") or ""),
                 model=_fmt_street_cell(row.get("model"), kind),
                 street=_fmt_street_cell(row.get("street"), kind),
                 gap=gap_text,
-                tests=row.get("tests") or "",
+                tests=_md_cell(row.get("tests") or ""),
             )
         )
-    n_analysts = block.get("n_analysts")
+    n_analysts = _finite(block.get("n_analysts"))
     rec = block.get("recommendation_key")
     note_bits = ["Yahoo analyst estimates, not management guidance."]
-    if n_analysts is not None:
-        note_bits.append(f"{int(n_analysts)} analysts on the target.")
+    if n_analysts is not None and int(round(n_analysts)) > 0:
+        note_bits.append(f"{int(round(n_analysts))} analysts on the target.")
     if rec:
         note_bits.append(f"Street recommendation key: {rec} (not this desk's band).")
     return "\n".join(lines) + "\n\n*" + " ".join(note_bits) + "*"
@@ -665,7 +694,7 @@ def _wacc_appendix(summary: Dict[str, Any], state: EquityResearchState) -> str:
     )
     terminal_wacc = applied.get("terminal_wacc") or wacc_block.get("terminal_wacc")
     diluted_source = inputs.get("diluted_shares_source") or "yahoo_basic_sharesOutstanding"
-    overhang = float(inputs.get("diluted_overhang_pct") or 0.0)
+    overhang = _finite(inputs.get("diluted_overhang_pct")) or 0.0
     diluted_basis = (
         f"{diluted_source} (+{overhang:.1%} vs basic)"
         if overhang > 0.0005
@@ -701,21 +730,15 @@ def _peer_table(matrix: Dict[str, Any]) -> str:
         "|---|---:|---:|---:|---:|",
     ]
     for ticker, values in metrics.items():
+        margin_text = _fmt_number(values.get("operating_margin_pct"))
+        growth_text = _fmt_number(values.get("revenue_growth_yoy_pct"))
         lines.append(
             "| {ticker} | {pe} | {ev} | {margin} | {growth} |".format(
-                ticker=ticker,
+                ticker=_md_cell(ticker),
                 pe=_fmt_number(values.get("forward_pe")),
                 ev=_fmt_number(values.get("ev_to_ebitda")),
-                margin=(
-                    f"{_fmt_number(values.get('operating_margin_pct'))}%"
-                    if values.get("operating_margin_pct") is not None
-                    else "N/A"
-                ),
-                growth=(
-                    f"{_fmt_number(values.get('revenue_growth_yoy_pct'))}%"
-                    if values.get("revenue_growth_yoy_pct") is not None
-                    else "N/A"
-                ),
+                margin=f"{margin_text}%" if margin_text != "N/A" else "N/A",
+                growth=f"{growth_text}%" if growth_text != "N/A" else "N/A",
             )
         )
     return "\n".join(lines)
@@ -727,8 +750,8 @@ def _sensitivity_table(grid: Dict[str, Any]) -> str:
     wacc_values = grid.get("wacc_values") or []
     growth_values = grid.get("terminal_growth_values") or []
     values = grid.get("intrinsic_value_per_share") or []
-    base_wacc = grid.get("base_wacc")
-    base_growth = grid.get("base_terminal_growth")
+    base_wacc = _finite(grid.get("base_wacc"))
+    base_growth = _finite(grid.get("base_terminal_growth"))
     header = "| Terminal growth \\ WACC | " + " | ".join(
         _fmt_percent(value) for value in wacc_values
     ) + " |"
@@ -736,14 +759,19 @@ def _sensitivity_table(grid: Dict[str, Any]) -> str:
     lines = [header, separator]
     for growth, row in zip(growth_values, values):
         cells = []
+        g_val = _finite(growth)
         for wacc, value in zip(wacc_values, row):
-            cell = "N/A" if value is None else f"${value:,.2f}"
+            w_val = _finite(wacc)
+            v_val = _finite(value)
+            cell = "N/A" if v_val is None else f"${v_val:,.2f}"
             if (
-                value is not None
+                v_val is not None
+                and w_val is not None
+                and g_val is not None
                 and base_wacc is not None
                 and base_growth is not None
-                and abs(float(wacc) - float(base_wacc)) < 1e-8
-                and abs(float(growth) - float(base_growth)) < 1e-8
+                and abs(w_val - base_wacc) < 1e-8
+                and abs(g_val - base_growth) < 1e-8
             ):
                 cell = f"**{cell} (base)**"
             cells.append(cell)
@@ -762,8 +790,8 @@ def _projection_table(projections: List[Dict[str, Any]]) -> str:
         lines.append(
             "| {year} | {stage} | {revenue} | {ebit} | {eps} | {nopat} | "
             "{reinvestment} | {fcff} |".format(
-                year=row.get("year", "N/A"),
-                stage=row.get("stage", "N/A"),
+                year=_md_cell(row.get("year", "N/A")),
+                stage=_md_cell(row.get("stage", "N/A")),
                 revenue=_fmt_number(row.get("revenue")),
                 ebit=_fmt_number(row.get("ebit")),
                 eps=_fmt_usd(row.get("eps")) if row.get("eps") is not None else "N/A",
@@ -1019,8 +1047,9 @@ def lead_writer_node(state: EquityResearchState) -> Dict[str, Any]:
     ) or "corporate_fcff"
     findings: List[Dict[str, Any]] = state.get("review_findings") or []
     raw_intrinsic = state.get("calculated_dcf_value")
+    raw_intrinsic_val = _finite(raw_intrinsic)
     display_intrinsic = (
-        max(float(raw_intrinsic), 0.0) if raw_intrinsic is not None else None
+        max(raw_intrinsic_val, 0.0) if raw_intrinsic_val is not None else None
     )
     pack = build_report_pack(dict(state))
     summary["report_pack"] = pack
@@ -1104,6 +1133,16 @@ def lead_writer_node(state: EquityResearchState) -> Dict[str, Any]:
     peer_rationale = peer_selection.get("rationale") or (
         "No competitive peer-selection rationale was recorded."
     )
+    rel_w = _finite(pack.get("relative_weight"))
+    if rel_w is not None and rel_w > 0:
+        rel_weight_sentence = f"It is weighted {_fmt_percent(rel_w)} against the DCF."
+    elif pack.get("relative_value") is None:
+        rel_weight_sentence = (
+            "Peer EV/EBITDA was unavailable on this run, so relative weight is "
+            "0.00% and fair value is 100% DCF."
+        )
+    else:
+        rel_weight_sentence = "It is weighted 0.00% against the DCF on this run."
 
     memo = f"""{_header_block(state, pack)}
 > Model output only. The {rating} band uses a ±15% convention versus the last price
@@ -1177,7 +1216,7 @@ The published rating uses the reviewer- and assumption-auditor-accepted base pat
 
 The competitive analyst selected **{peer_names}** ({peer_selection.get("mode") or "auto"}). {peer_rationale}
 
-Peer-median EV/EBITDA is the market cross-check ({relative_method}). When available it is weighted {_fmt_percent(pack.get("relative_weight")) if pack.get("relative_weight") is not None else "30.00%"} against the DCF.
+Peer-median EV/EBITDA is the market cross-check ({relative_method}). {rel_weight_sentence}
 
 {_peer_table(state.get("peer_comparison_matrix") or {})}
 
